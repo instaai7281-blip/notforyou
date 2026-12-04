@@ -2650,9 +2650,9 @@ async def transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_to
                 pass
 
 
-def build_mirror_hub_keyboard(user_id: int, saved_sessions: list) -> InlineKeyboardMarkup:
-    """Builds interactive inline keyboard of saved mirror sessions."""
-    buttons = []
+def build_mirror_hub_keyboard(user_id: int, saved_sessions: list, page: int = 0) -> InlineKeyboardMarkup:
+    """Builds interactive paginated inline keyboard of ALL saved mirror sessions."""
+    valid_sessions = []
     for s in saved_sessions:
         src_id = s.get("src_chat_id")
         tgt_id = s.get("tgt_chat_id")
@@ -2661,9 +2661,18 @@ def build_mirror_hub_keyboard(user_id: int, saved_sessions: list) -> InlineKeybo
             if "_" in raw_id:
                 parts = raw_id.split("_")
                 src_id, tgt_id = parts[0], parts[1]
-        if not src_id or not tgt_id:
-            continue
-        
+        if src_id and tgt_id:
+            valid_sessions.append((s, src_id, tgt_id))
+
+    PAGE_SIZE = 10
+    total_sessions = len(valid_sessions)
+    total_pages = max(1, (total_sessions + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start_idx = page * PAGE_SIZE
+    end_idx = min(start_idx + PAGE_SIZE, total_sessions)
+
+    buttons = []
+    for s, src_id, tgt_id in valid_sessions[start_idx:end_idx]:
         src_t = (s.get("src_title") or f"{src_id}").strip()
         tgt_t = (s.get("tgt_title") or f"{tgt_id}").strip()
         if len(src_t) > 13:
@@ -2675,6 +2684,16 @@ def build_mirror_hub_keyboard(user_id: int, saved_sessions: list) -> InlineKeybo
         prefix = "⚡" if is_c2t else "📁"
         tag = "[C2T] " if is_c2t else ""
         buttons.append([InlineKeyboardButton(f"{prefix} {tag}{src_t} ➔ {tgt_t}", callback_data=f"tm_opt_{src_id}_{tgt_id}")])
+
+    # Pagination row if more than PAGE_SIZE sessions
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"tm_hub_page_{page - 1}"))
+        nav_row.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages} ({total_sessions})", callback_data="noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"tm_hub_page_{page + 1}"))
+        buttons.append(nav_row)
         
     buttons.append([
         InlineKeyboardButton("➕ Start Group Mirror", callback_data="tm_new"),
@@ -3976,15 +3995,17 @@ async def delete_single_session_callback(_, query: CallbackQuery):
         )
 
 
-@app.on_callback_query(filters.regex(r"^tm_hub$"))
+@app.on_callback_query(filters.regex(r"^tm_hub(?:_page_(\d+))?$"))
 async def back_to_hub_callback(_, query: CallbackQuery):
     user_id = query.from_user.id
     if await chk_mirror_user(user_id) != 0:
         await query.answer("🔒 Topic Mirror Plan required!", show_alert=True)
         return
+    await query.answer()
+    page = int(query.matches[0].group(1)) if query.matches[0].group(1) else 0
     saved_sessions = await db.get_user_mirror_sessions(user_id)
     if saved_sessions:
-        hub_kb = build_mirror_hub_keyboard(user_id, saved_sessions)
+        hub_kb = build_mirror_hub_keyboard(user_id, saved_sessions, page=page)
         await query.message.edit_text(
             f"🎛️ **Topic Mirroring Hub**\n\n"
             f"Found **{len(saved_sessions)}** saved group session(s).\n"
@@ -7049,32 +7070,48 @@ async def start_c2t_flow(user_id: int, message, is_callback: bool = False):
             await message.reply(err_active, parse_mode=ParseMode.HTML)
         return
 
+    active_chat_id = message.chat.id if (is_callback and message) else user_id
+    cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel & Back to Hub", callback_data="tm_hub")]])
+
     # STEP 1: Source Channel Link
+    step1_text = (
+        "📌 <b>CHANNEL ➔ TOPICS MIRROR</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "📥 <b>Step 1 of 3 — Source Channel Link</b>\n"
+        "<i>Jis channel me saare videos/files hain uska link bhejo.</i>\n\n"
+        "<b>Formats:</b>\n"
+        "• 📣 Channel link: <code>https://t.me/c/1234567890/1</code>\n"
+        "• 🎯 Public channel: <code>https://t.me/channel_username/1</code>\n"
+        "• 🆔 Channel ID: <code>-1001234567890</code>\n\n"
+        "❌ Send <code>/cancel</code> to abort."
+    )
+    if is_callback and message:
+        try:
+            await message.edit_text(step1_text, parse_mode=ParseMode.HTML, reply_markup=cancel_kb)
+        except Exception:
+            pass
+
     try:
         prompt_1 = await app.ask(
-            user_id,
-            "📌 <b>CHANNEL ➔ TOPICS MIRROR</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "📥 <b>Step 1 of 3 — Source Channel Link</b>\n"
-            "<i>Jis channel me saare videos/files hain uska link bhejo.</i>\n\n"
-            "<b>Formats:</b>\n"
-            "• 📣 Channel link: <code>https://t.me/c/1234567890/1</code>\n"
-            "• 🎯 Public channel: <code>https://t.me/channel_username/1</code>\n"
-            "• 🆔 Channel ID: <code>-1001234567890</code>\n\n"
-            "❌ Send <code>/cancel</code> to abort.",
+            chat_id=active_chat_id,
+            text="" if (is_callback and message) else step1_text,
+            user_id=user_id,
             timeout=300,
             parse_mode=ParseMode.HTML
         )
-    except Exception:
-        err_text = "⏱ <b>Prompt timed out!</b>\nPlease send /c2t in private chat with bot."
-        if is_callback:
-            await app.send_message(user_id, err_text, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        err_text = f"⏱ <b>Prompt timed out or cancelled.</b>\nUse <code>/c2t</code> in private chat anytime."
+        if is_callback and message:
+            try:
+                await message.edit_text(err_text, parse_mode=ParseMode.HTML, reply_markup=cancel_kb)
+            except Exception:
+                pass
         else:
             await message.reply(err_text, parse_mode=ParseMode.HTML)
         return
 
-    if prompt_1.text.strip() == "/cancel":
-        await app.send_message(user_id, "❌ Operation cancelled.")
+    if not prompt_1 or not getattr(prompt_1, "text", None) or prompt_1.text.strip() == "/cancel":
+        await app.send_message(active_chat_id, "❌ Operation cancelled.")
         return
 
     src_link = prompt_1.text.strip()

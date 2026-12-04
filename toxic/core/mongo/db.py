@@ -770,11 +770,13 @@ async def save_mirror_session_info(user_id, src_chat_id, tgt_chat_id, src_title,
     except Exception as e:
         print(f"[MongoDB] save_mirror_session_info error: {e}")
 
-async def get_user_mirror_sessions(user_id, limit=8):
+async def get_user_mirror_sessions(user_id, limit=0):
     """Retrieves all saved mirror sessions for a user, sorted by last updated."""
     cursor = mirror_db.find(
         {"$or": [{"user_id": user_id}, {"user_id": {"$exists": False}}]}
-    ).sort("updated_at", -1).limit(limit)
+    ).sort("updated_at", -1)
+    if limit and limit > 0:
+        cursor = cursor.limit(limit)
     sessions = []
     async for doc in cursor:
         sessions.append(doc)
