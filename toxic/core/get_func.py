@@ -99,6 +99,7 @@ def remove_chaudhary_fancy(text):
         r'mr\s*[~\s._\-]*यदुवंशी[^\n\s]*',
         r'(?:⌁\s*)?mr[\s._\-~]*yadav\s*🌿?(?:\.(?:mkv|mp4))?',
         r'Mr_Yaduvanshi_ji[^\s]*',
+        r'🏗️\s*',
     ]
     
     match_indices = set()
@@ -489,7 +490,7 @@ def format_caption_to_html(caption: str) -> str:
     caption = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", caption)
     caption = re.sub(r"\*(.*?)\*", r"<b>\1</b>", caption)
     caption = re.sub(r"__(.*?)__", r"<i>\1</i>", caption)
-    caption = re.sub(r"_(.*?)_", r"<i>\1</i>", caption)
+    # Do NOT convert single _..._ to italics so underscores in filenames (e.g. SI_Sanitary_Engineering) are preserved!
     caption = re.sub(r"~~(.*?)~~", r"<s>\1</s>", caption)
     caption = re.sub(r"\|\|(.*?)\|\|", r"<details>\1</details>", caption)
     caption = re.sub(r"\[(.*?)\]\((.*?)\)", r'<a href="\2">\1</a>', caption)

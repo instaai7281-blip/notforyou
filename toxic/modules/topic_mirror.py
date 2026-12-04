@@ -130,6 +130,7 @@ def remove_chaudhary_fancy(text: str) -> str:
         r'mr\s*[~\s._\-]*यदुवंशी[^\n\s]*',
         r'(?:⌁\s*)?mr[\s._\-~]*yadav\s*🌿?(?:\.(?:mkv|mp4))?',
         r'Mr_Yaduvanshi_ji[^\s]*',
+        r'🏗️\s*',
         r'toxic',
         r'@Xtractor_bot',
         r'Chosen\s*One',
