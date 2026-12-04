@@ -100,7 +100,7 @@ def remove_chaudhary_fancy(text: str) -> str:
         'ɪ': 'i', 'ᴊ': 'j', 'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 
         'ǫ': 'q', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'x': 'x', 
         'ʏ': 'y', 'ᴢ': 'z',
-        'ꫝ': 'h', 'ຮ': 's', 'ꪮ': 'o', 'ꪎ': 'x', 'ꪗ': 'y',
+        'ꫝ': 'h', 'ຮ': 's', 'ꪮ': 'o', 'ꪎ': 'x', 'ꪗ': 'y', 'ⱺ': 'o',
     }
     
     translated_chars = []
@@ -124,6 +124,12 @@ def remove_chaudhary_fancy(text: str) -> str:
         r'insaan[^a-zA-Z0-9\s]*',
         r'team\s*hs[^a-zA-Z0-9\s]*',
         r'team\s*hs\s*亗?',
+        r'(?:[♥❤️\u2665\uFE0F᚛⇳\s]*)admin\s*[﹕:\-➤>]*\s*(?:\[[^\]]*\]\([^)]*\)|[^\n]*)',
+        r'(?:🔖\s*)?format\s*[﹕:\-➤>]*\s*\d{3,4}x\d{3,4}(?:\s*⌁\s*[^\n]*)?(?:\s*\.(?:mkv|mp4|avi|webm))?',
+        r'\|?\s*💫?\s*~?\s*यदुवंशी[^\n\s]*',
+        r'mr\s*[~\s._\-]*यदुवंशी[^\n\s]*',
+        r'(?:⌁\s*)?mr[\s._\-~]*yadav\s*🌿?(?:\.(?:mkv|mp4))?',
+        r'Mr_Yaduvanshi_ji[^\s]*',
         r'toxic',
         r'@Xtractor_bot',
         r'Chosen\s*One',
@@ -2164,7 +2170,7 @@ async def transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_to
             except Exception:
                 pass
 
-        # Fallback to direct forward if copy_message is restricted
+        # Fallback to direct forward ONLY via Bot (app) if copy_message is restricted
         try:
             fwd_res = await app.forward_messages(
                 chat_id=tgt_chat_id,
@@ -2177,20 +2183,7 @@ async def transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_to
                 await _log_msg(fwd_res)
                 return True, "fast_forward", sent_id
         except Exception:
-            if userbot:
-                try:
-                    fwd_res = await userbot.forward_messages(
-                        chat_id=tgt_chat_id,
-                        from_chat_id=src_chat_id,
-                        message_ids=msg.id,
-                        message_thread_id=effective_tgt_topic_id
-                    )
-                    if fwd_res:
-                        sent_id = fwd_res[0].id if isinstance(fwd_res, list) else getattr(fwd_res, 'id', None)
-                        await _log_msg(fwd_res)
-                        return True, "fast_forward", sent_id
-                except Exception:
-                    pass
+            pass
 
         # ─────────────────────────────────────────────────────────────
         # 2.8 FAST PM RELAY: Userbot forwards to Bot PM → Bot server-side copies to Topic

@@ -66,7 +66,7 @@ def remove_chaudhary_fancy(text):
         'ǫ': 'q', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'x': 'x', 
         'ʏ': 'y', 'ᴢ': 'z',
         # Lao / Tai Viet / other mimics
-        'ꫝ': 'h', 'ຮ': 's', 'ꪮ': 'o', 'ꪎ': 'x', 'ꪗ': 'y',
+        'ꫝ': 'h', 'ຮ': 's', 'ꪮ': 'o', 'ꪎ': 'x', 'ꪗ': 'y', 'ⱺ': 'o',
     }
     
     # Pre-translate text for matching
@@ -93,6 +93,12 @@ def remove_chaudhary_fancy(text):
         r'team\s*hs[^a-zA-Z0-9\s]*',
         r'team\s*hs\s*亗?',
         r'(?:extracted|downloaded|download|uploaded|upload|forwarded)[\s_]*by\s*[:\-➤>–\-]*\s*[^\n]*',
+        r'(?:[♥❤️\u2665\uFE0F᚛⇳\s]*)admin\s*[﹕:\-➤>]*\s*(?:\[[^\]]*\]\([^)]*\)|[^\n]*)',
+        r'(?:🔖\s*)?format\s*[﹕:\-➤>]*\s*\d{3,4}x\d{3,4}(?:\s*⌁\s*[^\n]*)?(?:\s*\.(?:mkv|mp4|avi|webm))?',
+        r'\|?\s*💫?\s*~?\s*यदुवंशी[^\n\s]*',
+        r'mr\s*[~\s._\-]*यदुवंशी[^\n\s]*',
+        r'(?:⌁\s*)?mr[\s._\-~]*yadav\s*🌿?(?:\.(?:mkv|mp4))?',
+        r'Mr_Yaduvanshi_ji[^\s]*',
     ]
     
     match_indices = set()
@@ -239,12 +245,18 @@ def clean_filename(text, user_tag=""):
 def strip_links_except_youtube(text: str) -> str:
     if not text:
         return ""
+    def md_link_replacer(match):
+        url = match.group(2)
+        if "youtube.com" in url.lower() or "youtu.be" in url.lower():
+            return match.group(0)
+        return ""
+    text = re.sub(r'\[([^\]]+)\]\((https?://[^\s\)]+|t\.me/[^\s\)]+|telegram\.me/[^\s\)]+|telegram\.dog/[^\s\)]+|tg://[^\s\)]+)\)', md_link_replacer, text)
     def link_replacer(match):
         url = match.group(0)
         if "youtube.com" in url.lower() or "youtu.be" in url.lower():
             return url
         return ""
-    return re.sub(r'https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+', link_replacer, text)
+    return re.sub(r'https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+|telegram\.dog/\S+', link_replacer, text)
 
 
 def clean_text_message(text, sender=None):
@@ -965,39 +977,25 @@ async def get_msg(userbot: TelegramClient, sender: int, edit_id: int, msg_link: 
 
 
         # Check if Direct Forward is enabled for public links
+        # Use bot fast-copy (with caption cleaning & settings) instead of raw userbot.forward_messages!
         is_private = 't.me/c/' in msg_link or 't.me/b/' in msg_link or 'tg://openmessage' in msg_link
         is_direct_forward_enabled = get_user_forward_preference(sender)
         
         if not is_private and is_direct_forward_enabled:
             if not is_batch:
-                edit = await _safe_edit_or_send(app, sender, edit_id, "⚡ **Directly forwarding post...**")
-            try:
-                client_to_use = userbot if userbot else app
-                chat_resolved = chat
-                if isinstance(chat, str) and not chat.startswith("-") and not chat.isdigit():
+                edit = await _safe_edit_or_send(app, sender, edit_id, "⚡ **Fast-forwarding via Bot with your settings...**")
+            copy_ok = await copy_message_with_chat_id(app, userbot, sender, chat, msg_id, edit)
+            if copy_ok == "skipped":
+                if edit and not is_batch:
                     try:
-                        chat_entity = await client_to_use.get_chat(chat)
-                        chat_resolved = chat_entity.id
+                        await edit.delete()
                     except Exception:
                         pass
-                
-                target_chat_id = get_target_chat_id(sender)
-                topic_id = None
-                if '/' in str(target_chat_id):
-                    target_chat_id, topic_id = map(int, str(target_chat_id).split('/', 1))
-                
-                fwd_kwargs = {"reply_to_message_id": topic_id} if topic_id else {}
-                await client_to_use.forward_messages(
-                    chat_id=target_chat_id,
-                    from_chat_id=chat_resolved,
-                    message_ids=msg_id,
-                    **fwd_kwargs
-                )
+                return "skipped"
+            if copy_ok:
                 if edit and not is_batch:
                     await edit.delete(2)
                 return True
-            except Exception as forward_err:
-                print(f"Direct forward failed (falling back to fast copy): {forward_err}")
 
         # Determine if we should try a fast copy or force download
         is_private = 't.me/c/' in msg_link or 't.me/b/' in msg_link or 'tg://openmessage' in msg_link
@@ -1594,7 +1592,7 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
 
             custom_caption = get_user_caption_preference(sender)
             filename = await get_media_filename(msg)
-            _raw_cap = msg.caption or ''
+            _raw_cap = (msg.caption.markdown if msg.caption and hasattr(msg.caption, 'markdown') else msg.caption) or ''
             _clean_cap = clean_surrogates(str(_raw_cap))
             final_caption = format_caption(_clean_cap, sender, custom_caption, filename=filename)
             
