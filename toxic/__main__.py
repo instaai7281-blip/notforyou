@@ -200,6 +200,45 @@ async def schedule_daily_plans_broadcast():
     """Daily upgrade plans broadcast disabled by admin."""
     return
 
+async def _preempt_all_bot_tasks(reason: str = "Auto-Update Priority"):
+    """Stops ALL running Batch, Topic Mirror, C2T, and Range Forwarder tasks on THIS bot so only the priority task runs."""
+    stopped_any = False
+    try:
+        from toxic.modules.main import batch_active_loops, users_loop
+        for uid in list(batch_active_loops.keys()):
+            if batch_active_loops.get(uid):
+                batch_active_loops[uid] = False
+                stopped_any = True
+        for uid in list(users_loop.keys()):
+            if users_loop.get(uid):
+                users_loop[uid] = False
+                stopped_any = True
+    except Exception:
+        pass
+
+    try:
+        from toxic.modules.topic_mirror import active_mirrors, stop_all_active_mirrors
+        if active_mirrors:
+            stop_all_active_mirrors()
+            stopped_any = True
+    except Exception:
+        pass
+
+    try:
+        from toxic.modules.range_forwarder import active_range_jobs
+        for uid in list(active_range_jobs.keys()):
+            if isinstance(active_range_jobs.get(uid), dict) and active_range_jobs[uid].get("running"):
+                active_range_jobs[uid]["running"] = False
+                stopped_any = True
+    except Exception:
+        pass
+
+    if stopped_any:
+        print(f"[TaskPreempt] 🛑 Stopped all running tasks for {reason}. Waiting 3s for clean release...")
+        await asyncio.sleep(3.0)
+    return stopped_any
+
+
 async def schedule_mirror_auto_updates():
     """High-Priority Scheduled Mirror & C2T Auto-Update Engine (Per-Bot Isolated)."""
     import datetime
@@ -278,6 +317,9 @@ async def schedule_mirror_auto_updates():
                             except Exception:
                                 pass
 
+                        # Pre-empt and stop ALL currently running tasks on THIS bot first!
+                        await _preempt_all_bot_tasks(reason=f"Scheduled Auto-Update ({src_title})")
+
                         # Run the mirror sync task
                         try:
                             sess_type = sess.get("session_type", "mirror")
@@ -313,14 +355,32 @@ async def schedule_mirror_auto_updates():
         await asyncio.sleep(25)  # Check every 25 seconds for precise matching
 
 
+_auto_resume_already_ran = False
+
 async def auto_resume_last_task_on_boot():
     """Resumes ONLY the single latest interrupted task for this bot after a restart; older tasks stay stopped."""
+    global _auto_resume_already_ran
+    if _auto_resume_already_ran:
+        return
+    _auto_resume_already_ran = True
+
     import toxic
     from toxic.core.mongo.db import get_bot_last_task, clear_bot_last_task
     from toxic import app
 
     await asyncio.sleep(15)
     bot_key = str(getattr(toxic, "BOT_ID", None) or (app.me.id if getattr(app, "me", None) else "default"))
+
+    # Safety check: if ANY task already started on this bot since boot, do NOT spawn a second one!
+    try:
+        from toxic.modules.main import batch_active_loops
+        from toxic.modules.topic_mirror import active_mirrors
+        if any(batch_active_loops.values()) or active_mirrors:
+            print("[AutoResume] ⚠️ Another task is already active on this bot. Skipping auto-resume to keep strictly 1 task.")
+            return
+    except Exception:
+        pass
+
     task_doc = await get_bot_last_task(bot_key)
     if not task_doc:
         return
