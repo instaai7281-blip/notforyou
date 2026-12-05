@@ -3289,43 +3289,58 @@ async def skip_topic_callback(_, query: CallbackQuery):
         await query.answer("❌ You are not authorized to skip this topic.", show_alert=True)
 
 
-@app.on_callback_query(filters.regex(r"^tm_opt_(-?\d+)_(-?\d+)$"))
+@app.on_callback_query(filters.regex(r"^tm_opt_(.+?)_(-?\d+)$"))
 async def session_options_callback(_, query: CallbackQuery):
+    import html as _html
     user_id = query.from_user.id
     if await chk_mirror_user(user_id) != 0:
         await query.answer("🔒 Topic Mirroring requires the Topic Mirror Plan! Use /plans.", show_alert=True)
         return
-    match = re.search(r"^tm_opt_(-?\d+)_(-?\d+)$", query.data)
-    src_chat_id = int(match.group(1))
+    await query.answer()
+    match = re.search(r"^tm_opt_(.+?)_(-?\d+)$", query.data)
+    raw_src = match.group(1)
+    src_chat_id = int(raw_src) if raw_src.lstrip("-").isdigit() else raw_src
     tgt_chat_id = int(match.group(2))
     session = await db.get_mirror_session(src_chat_id, tgt_chat_id)
-    src_title = session.get("src_title") or str(src_chat_id)
-    tgt_title = session.get("tgt_title") or str(tgt_chat_id)
+    if not session:
+        session = await db.get_mirror_session(str(src_chat_id), tgt_chat_id) or {}
+    src_title = _html.escape(str(session.get("src_title") or src_chat_id))
+    tgt_title = _html.escape(str(session.get("tgt_title") or tgt_chat_id))
     topic_count = len(session.get("topics", {}))
     auto_schedule = _get_bot_auto_schedule(session)
+    is_live = _get_bot_live_detect(session)
+    live_badge = "🟢 ON" if is_live else "🔴 OFF"
     
     sched_info = ""
     if auto_schedule and auto_schedule.get("enabled"):
         h = auto_schedule.get("hour", 0)
         m = auto_schedule.get("minute", 0)
-        tz = auto_schedule.get("tz_label", "UTC")
-        last = auto_schedule.get("last_run_date") or "Never"
-        sched_info = f"\n> ⏰ **Auto-Update:** `{h:02d}:{m:02d} {tz}` | Last Run: `{last}`"
+        tz = _html.escape(str(auto_schedule.get("tz_label", "UTC")))
+        last = _html.escape(str(auto_schedule.get("last_run_date") or "Never"))
+        sched_info = f"\n⏰ <b>Auto-Update:</b> <code>{h:02d}:{m:02d} {tz}</code> | Last: <code>{last}</code>"
 
-    text = (
-        f"🎛️ **Mirror Session Options**\n\n"
-        f"> 📤 **Source Group:** `{src_title}` (`{src_chat_id}`)\n"
-        f"> 📥 **Target Group:** `{tgt_title}` (`{tgt_chat_id}`)\n"
-        f"> 📂 **Saved Topic Checkpoints:** `{topic_count}` topic(s) mapped"
-        f"{sched_info}\n\n"
-        f"Choose an option below to view/manage individual topics, sync, rename, or continue mirroring:"
+    html_text = (
+        f"🎛️ <b>Mirror Session Options</b>\n\n"
+        f"<blockquote>"
+        f"📤 <b>Source:</b> <code>{src_title}</code> (<code>{src_chat_id}</code>)\n"
+        f"📥 <b>Target:</b> <code>{tgt_title}</code> (<code>{tgt_chat_id}</code>)\n"
+        f"📂 <b>Saved Topics:</b> <code>{topic_count}</code> topic(s)\n"
+        f"📡 <b>Live Auto-Detect:</b> <code>{live_badge}</code>"
+        f"{sched_info}"
+        f"</blockquote>\n\n"
+        f"Choose an option below to view/manage topics, sync, or continue mirroring:"
     )
-    html_text = format_caption_to_html(text)
-    await query.message.edit_text(
-        html_text if html_text else text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=build_session_action_keyboard(src_chat_id, tgt_chat_id, topic_count, auto_schedule=auto_schedule, session=session)
-    )
+    kb = build_session_action_keyboard(src_chat_id, tgt_chat_id, topic_count, auto_schedule=auto_schedule, session=session)
+    try:
+        await query.message.edit_text(html_text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        try:
+            await query.message.edit_text(
+                f"🎛️ Mirror Session Options\n\nSource: {src_chat_id}\nTarget: {tgt_chat_id}\nTopics: {topic_count}",
+                reply_markup=kb
+            )
+        except Exception:
+            pass
 
 
 @app.on_callback_query(filters.regex(r"^tm_live_(-?\d+)_(-?\d+)$"))
