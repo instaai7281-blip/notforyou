@@ -5440,6 +5440,7 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
 
 
     control_kb = get_mirror_keyboard(user_id)
+    was_interrupted_by_shutdown = False
 
     async def _update_status(text: str, reply_markup=None):
         nonlocal status_msg
@@ -6376,6 +6377,10 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
 
 
 
+    except asyncio.CancelledError:
+        was_interrupted_by_shutdown = True
+        print(f"[TopicMirror] Task interrupted by shutdown/restart; keeping Auto-Resume checkpoint active!")
+        raise
     except Exception as general_err:
         print(f"[TopicMirror] General error: {general_err}")
         try:
@@ -6385,7 +6390,8 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
     finally:
         was_running = bool(active_mirrors.get(user_id, {}).get("running", True))
         active_mirrors.pop(user_id, None)
-        await db.clear_bot_last_task(_get_bot_id_str(), "completed" if was_running else "stopped")
+        if not was_interrupted_by_shutdown:
+            await db.clear_bot_last_task(_get_bot_id_str(), "completed" if was_running else "stopped")
         if is_temp_userbot and userbot:
             try:
                 await userbot.stop()

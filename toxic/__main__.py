@@ -390,6 +390,35 @@ async def auto_resume_last_task_on_boot():
         await clear_bot_last_task(bot_key, "stopped")
 
 
+async def smart_disk_cleaner_loop():
+    """Smart Auto-Disk Cleaner: removes stuck/incomplete files older than 1 hour in downloads/ every 30 min. Zero impact on MongoDB checkpoints."""
+    import os, time
+    while True:
+        try:
+            dl_dir = os.path.abspath("downloads")
+            if os.path.exists(dl_dir):
+                now = time.time()
+                removed_files = 0
+                freed_bytes = 0
+                for root_d, _, files in os.walk(dl_dir):
+                    for fname in files:
+                        fpath = os.path.join(root_d, fname)
+                        try:
+                            st = os.stat(fpath)
+                            if (now - st.st_mtime) > 3600:  # Older than 1 hour
+                                fsize = st.st_size
+                                os.remove(fpath)
+                                removed_files += 1
+                                freed_bytes += fsize
+                        except Exception:
+                            pass
+                if removed_files > 0:
+                    print(f"[AutoDiskCleaner] 🧹 Cleaned {removed_files} stale file(s), freed {freed_bytes / (1024*1024):.1f} MB.")
+        except Exception as e:
+            print(f"[AutoDiskCleaner] Error: {e}")
+        await asyncio.sleep(1800)  # Run every 30 minutes
+
+
 async def smart_content_detector_loop():
     """Smart Content Detector: watches live-enabled source groups/channels and auto-extracts new posts into Target Topics."""
     import toxic
@@ -628,6 +657,7 @@ Status: Running Successfully...
     asyncio.create_task(auto_resume_last_task_on_boot())
     asyncio.create_task(clean_contact_from_all_group_bios_on_boot())
     asyncio.create_task(smart_content_detector_loop())
+    asyncio.create_task(smart_disk_cleaner_loop())
     # All background auto-discovery and scraping disabled on boot for zero idle overhead & instant manual response
     print("Bot ready for manual commands (Auto-background sync disabled on restart)...")
     await idle()
