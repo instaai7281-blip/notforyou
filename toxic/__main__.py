@@ -390,6 +390,106 @@ async def auto_resume_last_task_on_boot():
         await clear_bot_last_task(bot_key, "stopped")
 
 
+async def smart_content_detector_loop():
+    """Smart Content Detector: watches live-enabled source groups/channels and auto-extracts new posts into Target Topics."""
+    import toxic
+    from toxic import app
+    from toxic.core.mongo.db import get_all_live_detect_sessions
+    from toxic.core.get_func import get_client
+    from toxic.core.userbot_manager import get_or_create_userbot
+    from toxic.modules.topic_mirror import is_user_mirror_running, run_topic_mirror, run_channel_to_topics_mirror
+
+    print("[SmartDetector] Live Content Detector engine started (45s poll).")
+    await asyncio.sleep(40)
+    bot_key = str(getattr(toxic, "BOT_ID", None) or (app.me.id if getattr(app, "me", None) else "default"))
+
+    while True:
+        try:
+            sessions = await get_all_live_detect_sessions(bot_id=bot_key)
+            for sess in sessions:
+                try:
+                    src_chat_id = int(sess.get("src_chat_id", 0))
+                    tgt_chat_id = int(sess.get("tgt_chat_id", 0))
+                    user_id = int(sess.get("user_id", 0))
+                    if not src_chat_id or not tgt_chat_id or not user_id:
+                        continue
+
+                    # Skip if user already has an active mirror running
+                    user_running, _ = is_user_mirror_running(user_id)
+                    if user_running:
+                        continue
+
+                    last_msg_id = int(sess.get("last_msg_id", 0))
+                    # Also check max last_msg_id across topics if top-level is 0
+                    for t_info in (sess.get("topics") or {}).values():
+                        t_last = int(t_info.get("last_msg_id", 0) or 0)
+                        if t_last > last_msg_id:
+                            last_msg_id = t_last
+
+                    if last_msg_id <= 0:
+                        continue
+
+                    # Pick an available client to peek latest message ID in source
+                    client = await get_or_create_userbot(user_id)
+                    if not client or not getattr(client, "is_connected", False):
+                        client = get_client() or app
+
+                    latest_id = 0
+                    try:
+                        async for m in client.get_chat_history(src_chat_id, limit=1):
+                            latest_id = int(m.id)
+                            break
+                    except Exception:
+                        try:
+                            async for m in app.get_chat_history(src_chat_id, limit=1):
+                                latest_id = int(m.id)
+                                break
+                        except Exception:
+                            pass
+
+                    if latest_id > last_msg_id:
+                        src_title = sess.get("src_title") or str(src_chat_id)
+                        tgt_title = sess.get("tgt_title") or str(tgt_chat_id)
+                        print(f"[SmartDetector] 📡 New content detected in '{src_title}' (latest=#{latest_id} > checkpoint=#{last_msg_id})! Auto-extracting...")
+                        notify_msg = None
+                        try:
+                            notify_msg = await app.send_message(
+                                user_id,
+                                f"📡 **[SMART CONTENT DETECTOR]**\n"
+                                f"━━━━━━━━━━━━━━━\n"
+                                f"🆕 New posts detected in `{src_title}` (`#{last_msg_id + 1}` ➔ `#{latest_id}`)\n"
+                                f"📥 **Target:** `{tgt_title}`\n"
+                                f"⚡ Auto-extracting now..."
+                            )
+                        except Exception:
+                            pass
+
+                        sess_type = sess.get("session_type", "mirror")
+                        if sess_type == "c2t":
+                            asyncio.create_task(run_channel_to_topics_mirror(
+                                user_id=user_id,
+                                src_chat_id=src_chat_id,
+                                tgt_chat_id=tgt_chat_id,
+                                status_msg=notify_msg,
+                                is_auto_update=True,
+                            ))
+                        else:
+                            asyncio.create_task(run_topic_mirror(
+                                user_id=user_id,
+                                src_chat_id=src_chat_id,
+                                tgt_chat_id=tgt_chat_id,
+                                mirror_all_topics=True,
+                                status_msg=notify_msg,
+                                is_auto_update=True,
+                            ))
+                except Exception as se:
+                    print(f"[SmartDetector] Session check error: {se}")
+                await asyncio.sleep(2)
+        except Exception as e:
+            print(f"[SmartDetector] Loop error: {e}")
+        await asyncio.sleep(45)
+
+
 async def clean_contact_from_all_group_bios_on_boot():
     """On startup, automatically removes any 'Contact: <id>' line from all connected groups/channels where auto-description was set."""
     import re
@@ -527,6 +627,7 @@ Status: Running Successfully...
     asyncio.create_task(telegram_connection_watchdog())
     asyncio.create_task(auto_resume_last_task_on_boot())
     asyncio.create_task(clean_contact_from_all_group_bios_on_boot())
+    asyncio.create_task(smart_content_detector_loop())
     # All background auto-discovery and scraping disabled on boot for zero idle overhead & instant manual response
     print("Bot ready for manual commands (Auto-background sync disabled on restart)...")
     await idle()

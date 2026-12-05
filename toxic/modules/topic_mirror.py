@@ -2733,7 +2733,15 @@ def _get_bot_auto_schedule(session: dict) -> dict:
     return (session.get("auto_schedules") or {}).get(bot_key, {})
 
 
-def build_session_action_keyboard(src_chat_id: int, tgt_chat_id: int, topic_count: int = 0, auto_schedule: dict = None) -> InlineKeyboardMarkup:
+def _get_bot_live_detect(session: dict) -> bool:
+    """Reads whether Live Smart Content Detector is ON for this bot on this session."""
+    if not session:
+        return False
+    bot_key = _get_bot_id_str()
+    return bool((session.get("live_detect") or {}).get(bot_key, False))
+
+
+def build_session_action_keyboard(src_chat_id: int, tgt_chat_id: int, topic_count: int = 0, auto_schedule: dict = None, live_detect: bool = None, session: dict = None) -> InlineKeyboardMarkup:
     """Builds action options for a selected saved mirror session."""
     topic_btn_text = f"📂 View & Manage Topics ({topic_count})" if topic_count > 0 else "📂 View & Manage Topics"
     sched = auto_schedule or {}
@@ -2744,10 +2752,15 @@ def build_session_action_keyboard(src_chat_id: int, tgt_chat_id: int, topic_coun
         sched_btn = f"⏰ Auto-Update: ON ✅ ({h:02d}:{m:02d} {tz_label})"
     else:
         sched_btn = "⏰ Set Daily Auto-Update ⚙️"
+
+    is_live = live_detect if live_detect is not None else (_get_bot_live_detect(session) if session else False)
+    live_btn = "📡 Live Auto-Detect: ON 🟢" if is_live else "📡 Live Auto-Detect: OFF"
+
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(topic_btn_text, callback_data=f"tm_topics_{src_chat_id}_{tgt_chat_id}_0")],
         [InlineKeyboardButton("⚡ 𝟭-𝗖𝗹𝗶𝗰𝗸 𝗦𝘆𝗻𝗰 & 𝗨𝗽𝗱𝗮𝘁𝗲", callback_data=f"tm_sync_{src_chat_id}_{tgt_chat_id}")],
         [InlineKeyboardButton("🔎 𝗟𝗶𝘃𝗲 𝗦𝗰𝗮𝗻 & 𝗖𝗼𝗺𝗽𝗮𝗿𝗲", callback_data=f"tm_scan_{src_chat_id}_{tgt_chat_id}")],
+        [InlineKeyboardButton(live_btn, callback_data=f"tm_live_{src_chat_id}_{tgt_chat_id}")],
         [InlineKeyboardButton(sched_btn, callback_data=f"tm_autosched_{src_chat_id}_{tgt_chat_id}")],
         [
             InlineKeyboardButton("🎯 Mirror 1 Topic", callback_data=f"tm_picktopic_{src_chat_id}_{tgt_chat_id}"),
@@ -3311,7 +3324,44 @@ async def session_options_callback(_, query: CallbackQuery):
     await query.message.edit_text(
         html_text if html_text else text,
         parse_mode=ParseMode.HTML,
-        reply_markup=build_session_action_keyboard(src_chat_id, tgt_chat_id, topic_count, auto_schedule=auto_schedule)
+        reply_markup=build_session_action_keyboard(src_chat_id, tgt_chat_id, topic_count, auto_schedule=auto_schedule, session=session)
+    )
+
+
+@app.on_callback_query(filters.regex(r"^tm_live_(-?\d+)_(-?\d+)$"))
+async def toggle_live_detect_callback(_, query: CallbackQuery):
+    user_id = query.from_user.id
+    if await chk_mirror_user(user_id) != 0:
+        await query.answer("🔒 Topic Mirror Plan required!", show_alert=True)
+        return
+    match = re.search(r"^tm_live_(-?\d+)_(-?\d+)$", query.data)
+    src_chat_id = int(match.group(1))
+    tgt_chat_id = int(match.group(2))
+
+    new_state = await db.toggle_mirror_live_detect(src_chat_id, tgt_chat_id, bot_id=_get_bot_id_str())
+    await query.answer(
+        "📡 Live Auto-Detect ON! New posts in Source will be extracted automatically." if new_state else "📡 Live Auto-Detect turned OFF.",
+        show_alert=True
+    )
+    session = await db.get_mirror_session(src_chat_id, tgt_chat_id)
+    src_title = session.get("src_title") or str(src_chat_id)
+    tgt_title = session.get("tgt_title") or str(tgt_chat_id)
+    topic_count = len(session.get("topics", {}))
+    auto_schedule = _get_bot_auto_schedule(session)
+    live_badge = "🟢 ON (Auto-Extracting New Posts)" if new_state else "🔴 OFF"
+    text = (
+        f"🎛️ **Mirror Session Options**\n\n"
+        f"> 📤 **Source Group:** `{src_title}` (`{src_chat_id}`)\n"
+        f"> 📥 **Target Group:** `{tgt_title}` (`{tgt_chat_id}`)\n"
+        f"> 📂 **Saved Topic Checkpoints:** `{topic_count}` topic(s) mapped\n"
+        f"> 📡 **Live Auto-Detect:** `{live_badge}`\n\n"
+        f"Choose an option below:"
+    )
+    html_text = format_caption_to_html(text)
+    await query.message.edit_text(
+        html_text if html_text else text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_session_action_keyboard(src_chat_id, tgt_chat_id, topic_count, auto_schedule=auto_schedule, live_detect=new_state)
     )
 
 

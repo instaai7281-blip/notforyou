@@ -877,6 +877,39 @@ async def update_mirror_schedule_last_run(src_chat_id: int, tgt_chat_id: int, ru
         print(f"[MongoDB] update_mirror_schedule_last_run error: {e}")
 
 
+# ─── Per-Bot Smart Content Detector (Live Auto-Detect New Posts) ───
+
+async def toggle_mirror_live_detect(src_chat_id: int, tgt_chat_id: int, bot_id: str = "default") -> bool:
+    """Toggles Live Smart Content Detector ON/OFF for a specific bot on a mirror session."""
+    bot_key = str(bot_id or "default")
+    try:
+        doc = await mirror_db.find_one({"_id": f"{src_chat_id}_{tgt_chat_id}"}) or {}
+        current = bool((doc.get("live_detect") or {}).get(bot_key, False))
+        new_val = not current
+        await mirror_db.update_one(
+            {"_id": f"{src_chat_id}_{tgt_chat_id}"},
+            {"$set": {f"live_detect.{bot_key}": new_val, "updated_at": datetime.datetime.now()}},
+            upsert=True
+        )
+        return new_val
+    except Exception as e:
+        print(f"[MongoDB] toggle_mirror_live_detect error: {e}")
+        return False
+
+async def get_all_live_detect_sessions(bot_id: str = "default"):
+    """Returns all sessions where Smart Content Detector is enabled for THIS specific bot."""
+    bot_key = str(bot_id or "default")
+    try:
+        cursor = mirror_db.find({f"live_detect.{bot_key}": True})
+        sessions = []
+        async for doc in cursor:
+            sessions.append(doc)
+        return sessions
+    except Exception as e:
+        print(f"[MongoDB] get_all_live_detect_sessions error: {e}")
+        return []
+
+
 # ─── Per-Bot Last Active Task State (Auto-Resume Single Latest Task on Restart) ───
 bot_runtime_db = db["bot_runtime_state"]
 
