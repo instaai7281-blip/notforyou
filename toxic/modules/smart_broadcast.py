@@ -49,12 +49,20 @@ def extract_message_id(sent_msg):
         return extract_message_id(sent_msg[0])
     return getattr(sent_msg, "id", None) or getattr(sent_msg, "message_id", None)
 
-# ─── Database Helpers ───
+def _get_sb_bot_key() -> str:
+    import toxic
+    bid = getattr(toxic, "BOT_ID", None)
+    if not bid and getattr(app, "me", None):
+        bid = app.me.id
+    return str(bid or "default")
+
+# ─── Database Helpers (Per-Bot Isolated Config) ───
 async def get_sb_config():
-    cfg = await _cfg_col.find_one({"_id": "global_config"})
+    cfg_id = f"bot_config_{_get_sb_bot_key()}"
+    cfg = await _cfg_col.find_one({"_id": cfg_id})
     if not cfg:
         default_cfg = {
-            "_id": "global_config",
+            "_id": cfg_id,
             "is_active": False,
             "enable_groups": True,
             "enable_channels": True,
@@ -69,6 +77,7 @@ async def get_sb_config():
             "message_text": "⚡ **Welcome to Smart Auto-Broadcast!**\n\n> Configure your settings using `/smartbroadcast`.",
             "source_chat_id": None,
             "source_msg_id": None,
+            "source_bot_id": _get_sb_bot_key(),
             "last_run": None,
             "last_broadcast_round": 0
         }
@@ -77,7 +86,8 @@ async def get_sb_config():
     return cfg
 
 async def update_sb_config(update_dict: dict):
-    await _cfg_col.update_one({"_id": "global_config"}, {"$set": update_dict}, upsert=True)
+    cfg_id = f"bot_config_{_get_sb_bot_key()}"
+    await _cfg_col.update_one({"_id": cfg_id}, {"$set": update_dict}, upsert=True)
 
 async def add_sb_destination(chat_id: int, title: str, chat_type: str):
     try:
@@ -690,7 +700,10 @@ async def execute_smart_broadcast_round(manual: bool = False, status_msg: Messag
 
         async with sem:
             current_chat_title[0] = title
-            clients_to_try = [app] if cid > 0 else clients_pool
+            # CRITICAL: If source message is in a positive PM chat_id (bot DM), ONLY `app` can read it!
+            # Letting a userbot copy_message from a positive user_id fetches a completely wrong random message from the userbot's DM!
+            is_pm_source = bool(src_chat_id and int(src_chat_id) > 0)
+            clients_to_try = [app] if (cid > 0 or is_pm_source) else clients_pool
 
             for client in clients_to_try:
                 if not getattr(client, "is_connected", True):
@@ -1454,27 +1467,37 @@ async def smart_broadcast_callback(client: Client, callback_query: CallbackQuery
             "• Direct reply to any existing message!\n\n"
             "> Send /cancel to abort."
         )
-        if ask.text == "/cancel":
+        if not ask or (ask.text and ask.text.strip().lower() == "/cancel"):
             await ask.reply("Cancelled.")
         else:
-            if ask.reply_to_message:
-                target_msg = ask.reply_to_message
-                await update_sb_config({
-                    "source_chat_id": target_msg.chat.id,
-                    "source_msg_id": target_msg.id,
-                    "content_type": "reply_msg",
-                    "message_text": target_msg.caption or target_msg.text or "Replied Message Content"
-                })
-                await ask.reply("✅ **Replied message saved as broadcast payload!**")
-            else:
-                raw_text = ask.text.markdown if hasattr(ask.text, 'markdown') else ask.text
-                await update_sb_config({
-                    "source_chat_id": ask.chat.id,
-                    "source_msg_id": ask.id,
-                    "content_type": "text",
-                    "message_text": raw_text
-                })
-                await ask.reply("✅ **Broadcast message saved successfully!**")
+            target_msg = ask.reply_to_message if ask.reply_to_message else ask
+            raw_text = ""
+            if getattr(target_msg, "text", None):
+                raw_text = target_msg.text.markdown if hasattr(target_msg.text, "markdown") else str(target_msg.text)
+            elif getattr(target_msg, "caption", None):
+                raw_text = target_msg.caption.markdown if hasattr(target_msg.caption, "markdown") else str(target_msg.caption)
+
+            saved_src_chat = target_msg.chat.id
+            saved_src_msg = target_msg.id
+            # Mirror payload to LOG_GROUP if available so message_id is permanent & shared cleanly without PM ID collisions
+            if LOG_GROUP:
+                try:
+                    log_copy = await target_msg.copy(int(LOG_GROUP))
+                    if log_copy and getattr(log_copy, "id", None):
+                        saved_src_chat = int(LOG_GROUP)
+                        saved_src_msg = log_copy.id
+                except Exception:
+                    pass
+
+            c_type = "media" if getattr(target_msg, "media", None) else "text"
+            await update_sb_config({
+                "source_chat_id": saved_src_chat,
+                "source_msg_id": saved_src_msg,
+                "source_bot_id": _get_sb_bot_key(),
+                "content_type": c_type,
+                "message_text": raw_text or ("Media Payload" if c_type == "media" else "")
+            })
+            await ask.reply("✅ **Exact broadcast payload locked & saved for this bot!**")
         await render_smart_broadcast_menu(client, ask)
 
     elif data == "sb_preview_msg":
