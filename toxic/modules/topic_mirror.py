@@ -5450,6 +5450,7 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
             "force_sync": force_sync,
             "src_start_id": src_start_id,
             "src_end_id": src_end_id,
+            "status_msg_id": getattr(status_msg, "id", None) if status_msg else None,
         },
     )
 
@@ -5473,6 +5474,10 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                 status_msg = await app.send_message(user_id, text, reply_markup=reply_markup)
                 if user_id in active_mirrors and isinstance(active_mirrors[user_id], dict):
                     active_mirrors[user_id]["status_msg"] = status_msg
+                try:
+                    await db.update_bot_last_task_progress(_get_bot_id_str(), user_id, {"status_msg_id": status_msg.id})
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -6406,7 +6411,7 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
         was_running = bool(active_mirrors.get(user_id, {}).get("running", True))
         active_mirrors.pop(user_id, None)
         if not was_interrupted_by_shutdown:
-            await db.clear_bot_last_task(_get_bot_id_str(), "completed" if was_running else "stopped")
+            await db.clear_bot_last_task(_get_bot_id_str(), user_id, "completed" if was_running else "stopped")
         if is_temp_userbot and userbot:
             try:
                 await userbot.stop()
@@ -6747,6 +6752,7 @@ async def run_channel_to_topics_mirror(
             "tgt_chat_id": tgt_chat_id,
             "src_start_id": src_start_id,
             "src_end_id": src_end_id,
+            "status_msg_id": getattr(status_msg, "id", None) if status_msg else None,
         },
     )
     userbot, is_temp_userbot = await get_working_userbot(user_id)
@@ -7150,7 +7156,7 @@ async def run_channel_to_topics_mirror(
 
     was_running = bool(active_mirrors.get(user_id, {}).get("running", True))
     active_mirrors.pop(user_id, None)
-    await db.clear_bot_last_task(_get_bot_id_str(), "completed" if was_running else "stopped")
+    await db.clear_bot_last_task(_get_bot_id_str(), user_id, "completed" if was_running else "stopped")
 
     # Final summary card
     final_card = (

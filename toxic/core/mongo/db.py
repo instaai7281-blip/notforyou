@@ -910,19 +910,20 @@ async def get_all_live_detect_sessions(bot_id: str = "default"):
         return []
 
 
-# ─── Per-Bot Last Active Task State (Auto-Resume Single Latest Task on Restart) ───
+# ─── Per-Bot, Per-User Last Active Task State (Auto-Resume Latest Task Per User on Restart) ───
 bot_runtime_db = db["bot_runtime_state"]
 
 async def save_bot_last_task(bot_id: str, task_type: str, user_id: int, params: dict):
-    """Overwrites the single active task for this bot so only the latest task resumes after a restart."""
+    """Overwrites the single active task for (bot_id, user_id) so only the latest task per user resumes after a restart."""
     bot_key = str(bot_id or "default")
+    uid = int(user_id)
     try:
         await bot_runtime_db.update_one(
-            {"_id": f"last_task_{bot_key}"},
+            {"_id": f"last_task_{bot_key}_{uid}"},
             {"$set": {
                 "bot_id": bot_key,
                 "task_type": task_type,
-                "user_id": int(user_id),
+                "user_id": uid,
                 "params": params,
                 "status": "running",
                 "updated_at": datetime.datetime.now()
@@ -932,39 +933,44 @@ async def save_bot_last_task(bot_id: str, task_type: str, user_id: int, params: 
     except Exception as e:
         print(f"[MongoDB] save_bot_last_task error: {e}")
 
-async def update_bot_last_task_progress(bot_id: str, params_update: dict):
-    """Updates progress fields inside params for the currently tracked task."""
+async def update_bot_last_task_progress(bot_id: str, user_id: int, params_update: dict):
+    """Updates progress fields inside params for a specific user's currently tracked task."""
     bot_key = str(bot_id or "default")
+    uid = int(user_id)
     try:
         set_fields = {f"params.{k}": v for k, v in params_update.items()}
         set_fields["updated_at"] = datetime.datetime.now()
         await bot_runtime_db.update_one(
-            {"_id": f"last_task_{bot_key}", "status": "running"},
+            {"_id": f"last_task_{bot_key}_{uid}", "status": "running"},
             {"$set": set_fields}
         )
     except Exception as e:
         print(f"[MongoDB] update_bot_last_task_progress error: {e}")
 
-async def clear_bot_last_task(bot_id: str, final_status: str = "completed"):
-    """Marks the tracked task as finished/stopped so it does not auto-resume on next restart."""
+async def clear_bot_last_task(bot_id: str, user_id: int, final_status: str = "completed"):
+    """Marks a user's tracked task as finished/stopped so it does not auto-resume on next restart."""
     bot_key = str(bot_id or "default")
+    uid = int(user_id)
     try:
         await bot_runtime_db.update_one(
-            {"_id": f"last_task_{bot_key}"},
+            {"_id": f"last_task_{bot_key}_{uid}"},
             {"$set": {"status": final_status, "updated_at": datetime.datetime.now()}}
         )
     except Exception as e:
         print(f"[MongoDB] clear_bot_last_task error: {e}")
 
-async def get_bot_last_task(bot_id: str):
-    """Returns the last running task for this bot if interrupted by a restart, else None."""
+async def get_all_bot_last_tasks(bot_id: str):
+    """Returns all interrupted running tasks (1 latest task per user) for this bot."""
     bot_key = str(bot_id or "default")
     try:
-        doc = await bot_runtime_db.find_one({"_id": f"last_task_{bot_key}", "status": "running"})
-        return doc
+        cursor = bot_runtime_db.find({"bot_id": bot_key, "status": "running"})
+        tasks = []
+        async for doc in cursor:
+            tasks.append(doc)
+        return tasks
     except Exception as e:
-        print(f"[MongoDB] get_bot_last_task error: {e}")
-        return None
+        print(f"[MongoDB] get_all_bot_last_tasks error: {e}")
+        return []
 
 
 

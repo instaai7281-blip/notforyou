@@ -477,6 +477,7 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
         "current_i": cs,
         "is_tg_openmessage": is_tg_openmessage,
         "freecheck": freecheck,
+        "status_msg_id": getattr(pin_msg, "id", None),
     })
     userbot = None
     success_count = 0
@@ -510,7 +511,7 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
             # Save batch progress to MongoDB before processing so user can resume exactly here
             save_user_data(user_id, "last_batch_url", url)
             if (i - cs) % 5 == 0:
-                await update_bot_last_task_progress(bot_key, {"current_i": i})
+                await update_bot_last_task_progress(bot_key, user_id, {"current_i": i})
             
             try:
                 # Process the message with silent turbo batch mode (zero spam status messages)
@@ -654,14 +655,18 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
                 except Exception as e:
                     print(f"Failed to send complete message to target chat: {e}")
 
+    except asyncio.CancelledError:
+        was_interrupted = True
+        raise
     except Exception as e:
         await app.send_message(user_id, f"Critical Error: {e}")
     finally:
         batch_active_loops.pop(user_id, None)
-        try:
-            await clear_bot_last_task(bot_key, "completed" if locals().get("final_status") == "Completed" else "stopped")
-        except Exception:
-            pass
+        if not locals().get("was_interrupted", False):
+            try:
+                await clear_bot_last_task(bot_key, user_id, "completed" if locals().get("final_status") == "Completed" else "stopped")
+            except Exception:
+                pass
 
 
 @app.on_message(filters.command(["boss", "toggleboss", "bossalert"]))

@@ -358,96 +358,112 @@ async def schedule_mirror_auto_updates():
 _auto_resume_already_ran = False
 
 async def auto_resume_last_task_on_boot():
-    """Resumes ONLY the single latest interrupted task for this bot after a restart; older tasks stay stopped."""
+    """Resumes the latest interrupted task for EACH active/premium user on this bot after restart, stopping old UI cards first."""
     global _auto_resume_already_ran
     if _auto_resume_already_ran:
         return
     _auto_resume_already_ran = True
 
     import toxic
-    from toxic.core.mongo.db import get_bot_last_task, clear_bot_last_task
+    from toxic.core.mongo.db import get_all_bot_last_tasks, clear_bot_last_task
     from toxic import app
 
     await asyncio.sleep(15)
     bot_key = str(getattr(toxic, "BOT_ID", None) or (app.me.id if getattr(app, "me", None) else "default"))
-
-    # Safety check: if ANY task already started on this bot since boot, do NOT spawn a second one!
-    try:
-        from toxic.modules.main import batch_active_loops
-        from toxic.modules.topic_mirror import active_mirrors
-        if any(batch_active_loops.values()) or active_mirrors:
-            print("[AutoResume] ⚠️ Another task is already active on this bot. Skipping auto-resume to keep strictly 1 task.")
-            return
-    except Exception:
-        pass
-
-    task_doc = await get_bot_last_task(bot_key)
-    if not task_doc:
+    task_docs = await get_all_bot_last_tasks(bot_key)
+    if not task_docs:
         return
 
-    task_type = task_doc.get("task_type")
-    user_id = int(task_doc.get("user_id", 0))
-    params = task_doc.get("params") or {}
-    if not user_id:
-        await clear_bot_last_task(bot_key, "stopped")
-        return
+    from toxic.modules.main import batch_active_loops, execute_batch
+    from toxic.modules.topic_mirror import active_mirrors, stop_user_active_mirror, run_topic_mirror, run_channel_to_topics_mirror
 
-    print(f"[AutoResume] 🔄 Found interrupted '{task_type}' task for user {user_id} on bot {bot_key}. Resuming ONLY this latest task...")
-    notify_msg = None
-    try:
-        notify_msg = await app.send_message(
-            user_id,
-            f"🔄 **[AUTO-RESUME AFTER RESTART]**\n"
-            f"━━━━━━━━━━━━━━━\n"
-            f"⚡ Bot restart hone ke baad aapka **last active `{task_type.upper()}` task** saved checkpoint se continue ho raha hai!\n"
-            f"🛑 Purane sabhi tasks automatically stop kar diye gaye hain."
-        )
-    except Exception:
-        pass
+    for task_doc in task_docs:
+        task_type = task_doc.get("task_type")
+        user_id = int(task_doc.get("user_id", 0))
+        params = task_doc.get("params") or {}
+        if not user_id:
+            continue
 
-    try:
-        if task_type == "batch":
-            from toxic.modules.main import execute_batch
-            orig_cs = int(params.get("cs", 1))
-            orig_cl = int(params.get("cl", 1))
-            cur_i = int(params.get("current_i", orig_cs))
-            done_so_far = max(0, cur_i - orig_cs)
-            rem_cl = max(1, orig_cl - done_so_far)
-            asyncio.create_task(execute_batch(
-                user_id=user_id,
-                base_url=params.get("base_url", ""),
-                cs=cur_i,
-                cl=rem_cl,
-                is_tg_openmessage=bool(params.get("is_tg_openmessage", False)),
-                freecheck=int(params.get("freecheck", 0)),
-            ))
-        elif task_type == "mirror":
-            from toxic.modules.topic_mirror import run_topic_mirror
-            asyncio.create_task(run_topic_mirror(
-                user_id=user_id,
-                src_chat_id=int(params.get("src_chat_id", 0)),
-                tgt_chat_id=int(params.get("tgt_chat_id", 0)),
-                mirror_all_topics=bool(params.get("mirror_all_topics", True)),
-                detected_topic_id=params.get("detected_topic_id"),
-                forced_tgt_topic_id=params.get("forced_tgt_topic_id"),
-                status_msg=notify_msg,
-                force_sync=bool(params.get("force_sync", False)),
-                src_start_id=params.get("src_start_id"),
-                src_end_id=params.get("src_end_id"),
-            ))
-        elif task_type == "c2t":
-            from toxic.modules.topic_mirror import run_channel_to_topics_mirror
-            asyncio.create_task(run_channel_to_topics_mirror(
-                user_id=user_id,
-                src_chat_id=int(params.get("src_chat_id", 0)),
-                tgt_chat_id=int(params.get("tgt_chat_id", 0)),
-                src_start_id=params.get("src_start_id"),
-                src_end_id=params.get("src_end_id"),
-                status_msg=notify_msg,
-            ))
-    except Exception as e:
-        print(f"[AutoResume] Error resuming task: {e}")
-        await clear_bot_last_task(bot_key, "stopped")
+        # Ensure strictly 1 task per user on this bot
+        if batch_active_loops.get(user_id) or (user_id in active_mirrors and active_mirrors[user_id].get("running")):
+            print(f"[AutoResume] ⚠️ User {user_id} already has an active task. Skipping duplicate resume.")
+            continue
+
+        # Explicitly stop any lingering state for this user before resuming
+        stop_user_active_mirror(user_id)
+        batch_active_loops[user_id] = False
+
+        # Cleanly stop & mark the old progress card (above "I am restarted baby!") as stopped
+        old_msg_id = params.get("status_msg_id")
+        if old_msg_id:
+            try:
+                await app.edit_message_text(
+                    chat_id=user_id,
+                    message_id=int(old_msg_id),
+                    text="🛑 **Previous Task Stopped (Bot Restarted)**\n━━━━━━━━━━━━━━━\n✅ Resuming cleanly from saved checkpoint below...",
+                    reply_markup=None
+                )
+                try:
+                    await app.unpin_chat_message(chat_id=user_id, message_id=int(old_msg_id))
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        print(f"[AutoResume] 🔄 Resuming latest '{task_type}' task for user {user_id} on bot {bot_key}...")
+        notify_msg = None
+        try:
+            notify_msg = await app.send_message(
+                user_id,
+                f"🔄 **[AUTO-RESUME AFTER RESTART]**\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"🛑 Purana task stop kar diya gaya hai.\n"
+                f"⚡ Aapka **latest `{task_type.upper()}` task** saved checkpoint se continue ho raha hai!"
+            )
+        except Exception:
+            pass
+
+        try:
+            if task_type == "batch":
+                orig_cs = int(params.get("cs", 1))
+                orig_cl = int(params.get("cl", 1))
+                cur_i = int(params.get("current_i", orig_cs))
+                done_so_far = max(0, cur_i - orig_cs)
+                rem_cl = max(1, orig_cl - done_so_far)
+                asyncio.create_task(execute_batch(
+                    user_id=user_id,
+                    base_url=params.get("base_url", ""),
+                    cs=cur_i,
+                    cl=rem_cl,
+                    is_tg_openmessage=bool(params.get("is_tg_openmessage", False)),
+                    freecheck=int(params.get("freecheck", 0)),
+                ))
+            elif task_type == "mirror":
+                asyncio.create_task(run_topic_mirror(
+                    user_id=user_id,
+                    src_chat_id=int(params.get("src_chat_id", 0)),
+                    tgt_chat_id=int(params.get("tgt_chat_id", 0)),
+                    mirror_all_topics=bool(params.get("mirror_all_topics", True)),
+                    detected_topic_id=params.get("detected_topic_id"),
+                    forced_tgt_topic_id=params.get("forced_tgt_topic_id"),
+                    status_msg=notify_msg,
+                    force_sync=bool(params.get("force_sync", False)),
+                    src_start_id=params.get("src_start_id"),
+                    src_end_id=params.get("src_end_id"),
+                ))
+            elif task_type == "c2t":
+                asyncio.create_task(run_channel_to_topics_mirror(
+                    user_id=user_id,
+                    src_chat_id=int(params.get("src_chat_id", 0)),
+                    tgt_chat_id=int(params.get("tgt_chat_id", 0)),
+                    src_start_id=params.get("src_start_id"),
+                    src_end_id=params.get("src_end_id"),
+                    status_msg=notify_msg,
+                ))
+        except Exception as e:
+            print(f"[AutoResume] Error resuming task for {user_id}: {e}")
+            await clear_bot_last_task(bot_key, user_id, "stopped")
+        await asyncio.sleep(1.5)
 
 
 async def smart_disk_cleaner_loop():
