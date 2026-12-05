@@ -390,6 +390,53 @@ async def auto_resume_last_task_on_boot():
         await clear_bot_last_task(bot_key, "stopped")
 
 
+async def clean_contact_from_all_group_bios_on_boot():
+    """On startup, automatically removes any 'Contact: <id>' line from all connected groups/channels where auto-description was set."""
+    import re
+    from toxic import app
+    from toxic.core.mongo.db import get_all_broadcast_chats, mirror_db, strip_contact_line_from_bio
+    from pyrogram.errors import FloodWait
+
+    await asyncio.sleep(25)
+    try:
+        chat_ids = set()
+        try:
+            bchats = await get_all_broadcast_chats()
+            for c in bchats:
+                cid = c.get("chat_id") or c.get("_id")
+                if cid:
+                    chat_ids.add(int(cid))
+        except Exception:
+            pass
+
+        try:
+            async for doc in mirror_db.find({}):
+                if doc.get("tgt_chat_id"):
+                    chat_ids.add(int(doc["tgt_chat_id"]))
+        except Exception:
+            pass
+
+        cleaned_count = 0
+        for cid in chat_ids:
+            try:
+                chat_obj = await app.get_chat(cid)
+                desc = getattr(chat_obj, "description", None) or ""
+                if desc and re.search(r'(?im)\bcontact\s*:', desc):
+                    new_desc = strip_contact_line_from_bio(desc)
+                    if new_desc != desc:
+                        await app.set_chat_description(cid, new_desc)
+                        cleaned_count += 1
+                        await asyncio.sleep(1.2)
+            except FloodWait as fw:
+                await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
+            except Exception:
+                pass
+        if cleaned_count > 0:
+            print(f"[BioCleanup] ✅ Removed 'Contact: <id>' from {cleaned_count} group/channel descriptions on boot.")
+    except Exception as e:
+        print(f"[BioCleanup] Error: {e}")
+
+
 async def telegram_connection_watchdog():
     """Self-healing watchdog: detects dead TCP sockets / ConnectionResetError loops and auto-recovers without manual redeploy."""
     import os
@@ -479,6 +526,7 @@ Status: Running Successfully...
     asyncio.create_task(optimized_memory_cleanup())
     asyncio.create_task(telegram_connection_watchdog())
     asyncio.create_task(auto_resume_last_task_on_boot())
+    asyncio.create_task(clean_contact_from_all_group_bios_on_boot())
     # All background auto-discovery and scraping disabled on boot for zero idle overhead & instant manual response
     print("Bot ready for manual commands (Auto-background sync disabled on restart)...")
     await idle()

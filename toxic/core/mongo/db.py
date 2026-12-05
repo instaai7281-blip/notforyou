@@ -937,19 +937,27 @@ async def get_bot_last_task(bot_id: str):
 
 DEFAULT_GROUP_BIO = (
     "Don't DM to anyone ⚠️\n\n"
-    "https://telegra.ph/Disclaimer-cum-DMCA-09-13-2\n\n"
-    "Contact: @SALLAR_xbot"
+    "https://telegra.ph/Disclaimer-cum-DMCA-09-13-2"
 )
 
+def strip_contact_line_from_bio(bio_text: str) -> str:
+    """Removes any 'Contact: ...' line from group/channel bio text cleanly."""
+    if not bio_text:
+        return ""
+    import re
+    cleaned = re.sub(r'(?im)^[^\n]*\bcontact\s*:\s*[^\n]*$', '', bio_text)
+    cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
+    return cleaned
+
 async def get_custom_group_bio() -> str:
-    """Retrieves configured global group bio/description from MongoDB, or default."""
+    """Retrieves configured global group bio/description from MongoDB, or default (with Contact ID stripped)."""
     doc = await db.find_one({"_id": "global_group_bio"})
     if doc and doc.get("bio"):
         bio_val = doc["bio"]
-        if any(k in bio_val for k in ("Berlin", "CHOSEN_ONE")):
-            import re
-            bio_val = re.sub(r'(@BerlinxMoney_bot|@CHOSEN_ONEx_bot|BerlinxMoney_bot)', '@SALLAR_xbot', bio_val, flags=re.IGNORECASE)
-            await db.update_one({"_id": "global_group_bio"}, {"$set": {"bio": bio_val}})
+        cleaned = strip_contact_line_from_bio(bio_val)
+        if cleaned != bio_val:
+            await db.update_one({"_id": "global_group_bio"}, {"$set": {"bio": cleaned or DEFAULT_GROUP_BIO}})
+            bio_val = cleaned or DEFAULT_GROUP_BIO
         return bio_val
     return DEFAULT_GROUP_BIO
 
