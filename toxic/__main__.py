@@ -201,26 +201,27 @@ async def schedule_daily_plans_broadcast():
     return
 
 async def schedule_mirror_auto_updates():
-    """High-Priority Scheduled Mirror & C2T Auto-Update Engine with Active Task Pre-emption."""
+    """High-Priority Scheduled Mirror & C2T Auto-Update Engine (Per-Bot Isolated)."""
     import datetime
+    import toxic
     from toxic.core.mongo.db import (
         get_all_scheduled_mirror_sessions,
         update_mirror_schedule_last_run,
-        get_mirror_session
     )
     from toxic import app
     from config import OWNER_ID
 
-    print("[MirrorAutoScheduler] Daily auto-update scheduler started.")
+    print("[MirrorAutoScheduler] Daily auto-update scheduler started (per-bot isolated).")
     # Wait 60 seconds after bot boot so Telegram sessions and peer caches initialize cleanly
     await asyncio.sleep(60)
+    bot_key = str(getattr(toxic, "BOT_ID", None) or (app.me.id if getattr(app, "me", None) else "default"))
     while True:
         try:
             now_utc = datetime.datetime.now(datetime.timezone.utc)
-            sessions = await get_all_scheduled_mirror_sessions()
+            sessions = await get_all_scheduled_mirror_sessions(bot_id=bot_key)
             for sess in sessions:
                 try:
-                    auto_sched = sess.get("auto_schedule", {})
+                    auto_sched = (sess.get("auto_schedules") or {}).get(bot_key, {})
                     if not auto_sched or not auto_sched.get("enabled"):
                         continue
 
@@ -250,10 +251,10 @@ async def schedule_mirror_auto_updates():
                         if not src_chat_id or not tgt_chat_id or not user_id:
                             continue
 
-                        print(f"[MirrorAutoScheduler] ⏰ Auto-sync triggered: '{src_title}' → '{tgt_title}' at {hour:02d}:{minute:02d} {tz_label} (Date: {user_today_str})")
+                        print(f"[MirrorAutoScheduler] ⏰ Auto-sync triggered on bot {bot_key}: '{src_title}' → '{tgt_title}' at {hour:02d}:{minute:02d} {tz_label} (Date: {user_today_str})")
 
-                        # Mark as run immediately to prevent duplicate runs
-                        await update_mirror_schedule_last_run(src_chat_id, tgt_chat_id, user_today_str)
+                        # Mark as run immediately for THIS bot only
+                        await update_mirror_schedule_last_run(src_chat_id, tgt_chat_id, user_today_str, bot_id=bot_key)
 
                         # Notify user / owners
                         owner_list = OWNER_ID if isinstance(OWNER_ID, list) else [OWNER_ID]
@@ -310,6 +311,83 @@ async def schedule_mirror_auto_updates():
             print(f"[MirrorAutoScheduler] Scheduler error: {e}")
 
         await asyncio.sleep(25)  # Check every 25 seconds for precise matching
+
+
+async def auto_resume_last_task_on_boot():
+    """Resumes ONLY the single latest interrupted task for this bot after a restart; older tasks stay stopped."""
+    import toxic
+    from toxic.core.mongo.db import get_bot_last_task, clear_bot_last_task
+    from toxic import app
+
+    await asyncio.sleep(15)
+    bot_key = str(getattr(toxic, "BOT_ID", None) or (app.me.id if getattr(app, "me", None) else "default"))
+    task_doc = await get_bot_last_task(bot_key)
+    if not task_doc:
+        return
+
+    task_type = task_doc.get("task_type")
+    user_id = int(task_doc.get("user_id", 0))
+    params = task_doc.get("params") or {}
+    if not user_id:
+        await clear_bot_last_task(bot_key, "stopped")
+        return
+
+    print(f"[AutoResume] 🔄 Found interrupted '{task_type}' task for user {user_id} on bot {bot_key}. Resuming ONLY this latest task...")
+    notify_msg = None
+    try:
+        notify_msg = await app.send_message(
+            user_id,
+            f"🔄 **[AUTO-RESUME AFTER RESTART]**\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"⚡ Bot restart hone ke baad aapka **last active `{task_type.upper()}` task** saved checkpoint se continue ho raha hai!\n"
+            f"🛑 Purane sabhi tasks automatically stop kar diye gaye hain."
+        )
+    except Exception:
+        pass
+
+    try:
+        if task_type == "batch":
+            from toxic.modules.main import execute_batch
+            orig_cs = int(params.get("cs", 1))
+            orig_cl = int(params.get("cl", 1))
+            cur_i = int(params.get("current_i", orig_cs))
+            done_so_far = max(0, cur_i - orig_cs)
+            rem_cl = max(1, orig_cl - done_so_far)
+            asyncio.create_task(execute_batch(
+                user_id=user_id,
+                base_url=params.get("base_url", ""),
+                cs=cur_i,
+                cl=rem_cl,
+                is_tg_openmessage=bool(params.get("is_tg_openmessage", False)),
+                freecheck=int(params.get("freecheck", 0)),
+            ))
+        elif task_type == "mirror":
+            from toxic.modules.topic_mirror import run_topic_mirror
+            asyncio.create_task(run_topic_mirror(
+                user_id=user_id,
+                src_chat_id=int(params.get("src_chat_id", 0)),
+                tgt_chat_id=int(params.get("tgt_chat_id", 0)),
+                mirror_all_topics=bool(params.get("mirror_all_topics", True)),
+                detected_topic_id=params.get("detected_topic_id"),
+                forced_tgt_topic_id=params.get("forced_tgt_topic_id"),
+                status_msg=notify_msg,
+                force_sync=bool(params.get("force_sync", False)),
+                src_start_id=params.get("src_start_id"),
+                src_end_id=params.get("src_end_id"),
+            ))
+        elif task_type == "c2t":
+            from toxic.modules.topic_mirror import run_channel_to_topics_mirror
+            asyncio.create_task(run_channel_to_topics_mirror(
+                user_id=user_id,
+                src_chat_id=int(params.get("src_chat_id", 0)),
+                tgt_chat_id=int(params.get("tgt_chat_id", 0)),
+                src_start_id=params.get("src_start_id"),
+                src_end_id=params.get("src_end_id"),
+                status_msg=notify_msg,
+            ))
+    except Exception as e:
+        print(f"[AutoResume] Error resuming task: {e}")
+        await clear_bot_last_task(bot_key, "stopped")
 
 
 async def telegram_connection_watchdog():
@@ -400,6 +478,7 @@ Status: Running Successfully...
         print(f"[Boot] Notice starting view-once listeners: {vo_boot_err}")
     asyncio.create_task(optimized_memory_cleanup())
     asyncio.create_task(telegram_connection_watchdog())
+    asyncio.create_task(auto_resume_last_task_on_boot())
     # All background auto-discovery and scraping disabled on boot for zero idle overhead & instant manual response
     print("Bot ready for manual commands (Auto-background sync disabled on restart)...")
     await idle()

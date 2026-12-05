@@ -467,6 +467,17 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
         pass
 
     batch_active_loops[user_id] = True
+    import toxic
+    from toxic.core.mongo.db import save_bot_last_task, update_bot_last_task_progress, clear_bot_last_task
+    bot_key = str(getattr(toxic, "BOT_ID", None) or "default")
+    await save_bot_last_task(bot_key, "batch", user_id, {
+        "base_url": base_url,
+        "cs": cs,
+        "cl": cl,
+        "current_i": cs,
+        "is_tg_openmessage": is_tg_openmessage,
+        "freecheck": freecheck,
+    })
     userbot = None
     success_count = 0
     fail_count = 0
@@ -498,6 +509,8 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
             
             # Save batch progress to MongoDB before processing so user can resume exactly here
             save_user_data(user_id, "last_batch_url", url)
+            if (i - cs) % 5 == 0:
+                await update_bot_last_task_progress(bot_key, {"current_i": i})
             
             try:
                 # Process the message with silent turbo batch mode (zero spam status messages)
@@ -645,6 +658,10 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
         await app.send_message(user_id, f"Critical Error: {e}")
     finally:
         batch_active_loops.pop(user_id, None)
+        try:
+            await clear_bot_last_task(bot_key, "completed" if locals().get("final_status") == "Completed" else "stopped")
+        except Exception:
+            pass
 
 
 @app.on_message(filters.command(["boss", "toggleboss", "bossalert"]))

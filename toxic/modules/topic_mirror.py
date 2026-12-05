@@ -2716,6 +2716,23 @@ def build_mirror_hub_keyboard(user_id: int, saved_sessions: list, page: int = 0)
     return InlineKeyboardMarkup(buttons)
 
 
+def _get_bot_id_str() -> str:
+    """Returns the unique Telegram BOT_ID string for this running bot instance."""
+    import toxic
+    bid = getattr(toxic, "BOT_ID", None)
+    if not bid and getattr(app, "me", None):
+        bid = app.me.id
+    return str(bid or "default")
+
+
+def _get_bot_auto_schedule(session: dict) -> dict:
+    """Reads this specific bot's auto_schedule from session.auto_schedules.<bot_id>."""
+    if not session:
+        return {}
+    bot_key = _get_bot_id_str()
+    return (session.get("auto_schedules") or {}).get(bot_key, {})
+
+
 def build_session_action_keyboard(src_chat_id: int, tgt_chat_id: int, topic_count: int = 0, auto_schedule: dict = None) -> InlineKeyboardMarkup:
     """Builds action options for a selected saved mirror session."""
     topic_btn_text = f"📂 View & Manage Topics ({topic_count})" if topic_count > 0 else "📂 View & Manage Topics"
@@ -3272,7 +3289,7 @@ async def session_options_callback(_, query: CallbackQuery):
     src_title = session.get("src_title") or str(src_chat_id)
     tgt_title = session.get("tgt_title") or str(tgt_chat_id)
     topic_count = len(session.get("topics", {}))
-    auto_schedule = session.get("auto_schedule", {})
+    auto_schedule = _get_bot_auto_schedule(session)
     
     sched_info = ""
     if auto_schedule and auto_schedule.get("enabled"):
@@ -3590,7 +3607,7 @@ async def clean_duplicates_all_topics_callback(_, query: CallbackQuery):
             except Exception:
                 pass
 
-    final_kb = build_session_action_keyboard(src_chat_id, tgt_chat_id, topic_count=total_topics, auto_schedule=session.get("auto_schedule"))
+    final_kb = build_session_action_keyboard(src_chat_id, tgt_chat_id, topic_count=total_topics, auto_schedule=_get_bot_auto_schedule(session))
     final_card = (
         f"<blockquote>🎉 <b>All Topics Duplicate Cleaner Completed!</b></blockquote>\n\n"
         f"🏢 <b>Target Group:</b> <code>{tgt_chat_id}</code>\n"
@@ -3840,7 +3857,7 @@ async def auto_schedule_menu_callback(_, query: CallbackQuery):
     tgt_chat_id = int(match.group(2))
 
     session = await db.get_mirror_session(src_chat_id, tgt_chat_id)
-    auto_schedule = session.get("auto_schedule", {})
+    auto_schedule = _get_bot_auto_schedule(session)
 
     sched_status = "❌ Not Set"
     extra = ""
@@ -3919,7 +3936,7 @@ async def timezone_selected_callback(client, query: CallbackQuery):
         await ask.reply("❌ **Invalid time format!** Please use `HH:MM` (e.g. `06:30`). Try again with `/mirror`.")
         return
 
-    await db.set_mirror_auto_schedule(src_chat_id, tgt_chat_id, hour, minute, tz_offset, tz_code)
+    await db.set_mirror_auto_schedule(src_chat_id, tgt_chat_id, hour, minute, tz_offset, tz_code, bot_id=_get_bot_id_str())
 
     import datetime
     utc_hour = int((hour * 60 + minute - int(tz_offset * 60)) / 60 % 24)
@@ -3929,7 +3946,7 @@ async def timezone_selected_callback(client, query: CallbackQuery):
     src_title = session.get("src_title") or str(src_chat_id)
     tgt_title = session.get("tgt_title") or str(tgt_chat_id)
     topic_count = len(session.get("topics", {}))
-    auto_schedule = session.get("auto_schedule", {})
+    auto_schedule = _get_bot_auto_schedule(session)
 
     success_text = (
         f"✅ **Daily Auto-Update Scheduled!**\n\n"
@@ -3956,11 +3973,11 @@ async def disable_schedule_callback(_, query: CallbackQuery):
     match = re.search(r"^tm_disablesched_(-?\d+)_(-?\d+)$", query.data)
     src_chat_id = int(match.group(1))
     tgt_chat_id = int(match.group(2))
-    await db.disable_mirror_auto_schedule(src_chat_id, tgt_chat_id)
+    await db.disable_mirror_auto_schedule(src_chat_id, tgt_chat_id, bot_id=_get_bot_id_str())
     await query.answer("🚫 Auto-Update schedule disabled!", show_alert=True)
     session = await db.get_mirror_session(src_chat_id, tgt_chat_id)
     topic_count = len(session.get("topics", {}))
-    auto_schedule = session.get("auto_schedule", {})
+    auto_schedule = _get_bot_auto_schedule(session)
     await query.message.edit_text(
         "✅ **Auto-Update Disabled.**\n\nYou can re-enable it anytime from the session menu.",
         reply_markup=build_session_action_keyboard(src_chat_id, tgt_chat_id, topic_count, auto_schedule=auto_schedule)
@@ -4692,7 +4709,9 @@ async def run_single_link_mirror(
             except Exception:
                 pass
     finally:
+        was_running = bool(active_mirrors.get(user_id, {}).get("running", True))
         active_mirrors.pop(user_id, None)
+        await db.clear_bot_last_task(_get_bot_id_str(), "completed" if was_running else "stopped")
         if is_temp_userbot and userbot:
             try:
                 await userbot.stop()
@@ -5352,6 +5371,22 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
         else:
             await app.send_message(user_id, err_msg, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
+
+    await db.save_bot_last_task(
+        _get_bot_id_str(),
+        "mirror",
+        user_id,
+        {
+            "src_chat_id": src_chat_id,
+            "tgt_chat_id": tgt_chat_id,
+            "mirror_all_topics": mirror_all_topics,
+            "detected_topic_id": detected_topic_id,
+            "forced_tgt_topic_id": forced_tgt_topic_id,
+            "force_sync": force_sync,
+            "src_start_id": src_start_id,
+            "src_end_id": src_end_id,
+        },
+    )
 
 
     control_kb = get_mirror_keyboard(user_id)
@@ -6298,7 +6333,9 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
         except Exception:
             pass
     finally:
+        was_running = bool(active_mirrors.get(user_id, {}).get("running", True))
         active_mirrors.pop(user_id, None)
+        await db.clear_bot_last_task(_get_bot_id_str(), "completed" if was_running else "stopped")
         if is_temp_userbot and userbot:
             try:
                 await userbot.stop()
@@ -6630,6 +6667,17 @@ async def run_channel_to_topics_mirror(
                 await app.send_message(user_id, err_active, parse_mode=ParseMode.HTML)
             return
 
+    await db.save_bot_last_task(
+        _get_bot_id_str(),
+        "c2t",
+        user_id,
+        {
+            "src_chat_id": src_chat_id,
+            "tgt_chat_id": tgt_chat_id,
+            "src_start_id": src_start_id,
+            "src_end_id": src_end_id,
+        },
+    )
     userbot, is_temp_userbot = await get_working_userbot(user_id)
     src_client, src_chat, src_title, resolve_err = await resolve_source_chat_and_client(userbot, app, src_chat_id)
     if not src_client or not src_chat:
@@ -7029,7 +7077,9 @@ async def run_channel_to_topics_mirror(
                 except Exception:
                     pass
 
+    was_running = bool(active_mirrors.get(user_id, {}).get("running", True))
     active_mirrors.pop(user_id, None)
+    await db.clear_bot_last_task(_get_bot_id_str(), "completed" if was_running else "stopped")
 
     # Final summary card
     final_card = (

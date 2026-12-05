@@ -51,8 +51,8 @@ INSTA_COOKIES = getenv("INSTA_COOKIES", INST_COOKIES)
 TOXIC_ID = getenv("TOXIC_ID", "TOXIC-PRO-77414")
 MASTER_TOXIC_ID = getenv("MASTER_TOXIC_ID", "TOXIC-PRO-77414")
 
-# Optimization: Number of concurrent tasks
-MAX_CONCURRENT_TASKS = int(getenv("MAX_CONCURRENT_TASKS", "20"))
+# Optimization: Number of concurrent tasks (tuned to avoid 512MB OOM crashes while keeping high throughput)
+MAX_CONCURRENT_TASKS = int(getenv("MAX_CONCURRENT_TASKS", "8"))
 
 import os
 THUMBNAIL_DIR = os.path.abspath("./thumbnails")

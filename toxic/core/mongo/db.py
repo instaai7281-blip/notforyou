@@ -817,15 +817,16 @@ async def update_mirror_session_target(src_chat_id, old_tgt_chat_id, new_tgt_cha
     return False
 
 
-# ─── Auto-Schedule Helpers for Mirror Sessions ───
+# ─── Auto-Schedule Helpers for Mirror Sessions (Per-Bot Isolated) ───
 
-async def set_mirror_auto_schedule(src_chat_id: int, tgt_chat_id: int, hour: int, minute: int, timezone_offset: float, timezone_label: str):
-    """Saves a daily auto-sync schedule for a mirror session."""
+async def set_mirror_auto_schedule(src_chat_id: int, tgt_chat_id: int, hour: int, minute: int, timezone_offset: float, timezone_label: str, bot_id: str = "default"):
+    """Saves a daily auto-sync schedule for a specific bot on a mirror session."""
+    bot_key = str(bot_id or "default")
     try:
         await mirror_db.update_one(
             {"_id": f"{src_chat_id}_{tgt_chat_id}"},
             {"$set": {
-                "auto_schedule": {
+                f"auto_schedules.{bot_key}": {
                     "enabled": True,
                     "hour": hour,
                     "minute": minute,
@@ -840,20 +841,22 @@ async def set_mirror_auto_schedule(src_chat_id: int, tgt_chat_id: int, hour: int
     except Exception as e:
         print(f"[MongoDB] set_mirror_auto_schedule error: {e}")
 
-async def disable_mirror_auto_schedule(src_chat_id: int, tgt_chat_id: int):
-    """Disables the daily auto-sync schedule for a mirror session."""
+async def disable_mirror_auto_schedule(src_chat_id: int, tgt_chat_id: int, bot_id: str = "default"):
+    """Disables the daily auto-sync schedule for a specific bot on a mirror session."""
+    bot_key = str(bot_id or "default")
     try:
         await mirror_db.update_one(
             {"_id": f"{src_chat_id}_{tgt_chat_id}"},
-            {"$set": {"auto_schedule.enabled": False, "updated_at": datetime.datetime.now()}}
+            {"$set": {f"auto_schedules.{bot_key}.enabled": False, "updated_at": datetime.datetime.now()}}
         )
     except Exception as e:
         print(f"[MongoDB] disable_mirror_auto_schedule error: {e}")
 
-async def get_all_scheduled_mirror_sessions():
-    """Returns all sessions that have an active auto-schedule enabled."""
+async def get_all_scheduled_mirror_sessions(bot_id: str = "default"):
+    """Returns all sessions that have an active auto-schedule enabled for THIS specific bot."""
+    bot_key = str(bot_id or "default")
     try:
-        cursor = mirror_db.find({"auto_schedule.enabled": True})
+        cursor = mirror_db.find({f"auto_schedules.{bot_key}.enabled": True})
         sessions = []
         async for doc in cursor:
             sessions.append(doc)
@@ -862,15 +865,73 @@ async def get_all_scheduled_mirror_sessions():
         print(f"[MongoDB] get_all_scheduled_mirror_sessions error: {e}")
         return []
 
-async def update_mirror_schedule_last_run(src_chat_id: int, tgt_chat_id: int, run_date: str):
-    """Updates last_run_date for a scheduled mirror session."""
+async def update_mirror_schedule_last_run(src_chat_id: int, tgt_chat_id: int, run_date: str, bot_id: str = "default"):
+    """Updates last_run_date for a specific bot's scheduled mirror session."""
+    bot_key = str(bot_id or "default")
     try:
         await mirror_db.update_one(
             {"_id": f"{src_chat_id}_{tgt_chat_id}"},
-            {"$set": {"auto_schedule.last_run_date": run_date}}
+            {"$set": {f"auto_schedules.{bot_key}.last_run_date": run_date}}
         )
     except Exception as e:
         print(f"[MongoDB] update_mirror_schedule_last_run error: {e}")
+
+
+# ─── Per-Bot Last Active Task State (Auto-Resume Single Latest Task on Restart) ───
+bot_runtime_db = db["bot_runtime_state"]
+
+async def save_bot_last_task(bot_id: str, task_type: str, user_id: int, params: dict):
+    """Overwrites the single active task for this bot so only the latest task resumes after a restart."""
+    bot_key = str(bot_id or "default")
+    try:
+        await bot_runtime_db.update_one(
+            {"_id": f"last_task_{bot_key}"},
+            {"$set": {
+                "bot_id": bot_key,
+                "task_type": task_type,
+                "user_id": int(user_id),
+                "params": params,
+                "status": "running",
+                "updated_at": datetime.datetime.now()
+            }},
+            upsert=True
+        )
+    except Exception as e:
+        print(f"[MongoDB] save_bot_last_task error: {e}")
+
+async def update_bot_last_task_progress(bot_id: str, params_update: dict):
+    """Updates progress fields inside params for the currently tracked task."""
+    bot_key = str(bot_id or "default")
+    try:
+        set_fields = {f"params.{k}": v for k, v in params_update.items()}
+        set_fields["updated_at"] = datetime.datetime.now()
+        await bot_runtime_db.update_one(
+            {"_id": f"last_task_{bot_key}", "status": "running"},
+            {"$set": set_fields}
+        )
+    except Exception as e:
+        print(f"[MongoDB] update_bot_last_task_progress error: {e}")
+
+async def clear_bot_last_task(bot_id: str, final_status: str = "completed"):
+    """Marks the tracked task as finished/stopped so it does not auto-resume on next restart."""
+    bot_key = str(bot_id or "default")
+    try:
+        await bot_runtime_db.update_one(
+            {"_id": f"last_task_{bot_key}"},
+            {"$set": {"status": final_status, "updated_at": datetime.datetime.now()}}
+        )
+    except Exception as e:
+        print(f"[MongoDB] clear_bot_last_task error: {e}")
+
+async def get_bot_last_task(bot_id: str):
+    """Returns the last running task for this bot if interrupted by a restart, else None."""
+    bot_key = str(bot_id or "default")
+    try:
+        doc = await bot_runtime_db.find_one({"_id": f"last_task_{bot_key}", "status": "running"})
+        return doc
+    except Exception as e:
+        print(f"[MongoDB] get_bot_last_task error: {e}")
+        return None
 
 
 
