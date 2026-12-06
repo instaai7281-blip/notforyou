@@ -5554,9 +5554,11 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
     except Exception:
         pass
 
-    # Register active mirror EARLY so /cancel works instantly even during initialization!
+    # Register active mirror EARLY (preserving task & cancelled flag) so /cancel works instantly even during initialization!
     active_mirrors[user_id] = {
         "running": True,
+        "cancelled": False,
+        "task": asyncio.current_task(),
         "skip_topic": False,
         "current_topic": "Initializing...",
         "src_chat_id": src_chat_id,
@@ -5573,6 +5575,7 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
 
     # Fast cancellation check
     if not active_mirrors.get(user_id, {}).get("running", True):
+        active_mirrors.pop(user_id, None)
         return
 
     await _update_status(
@@ -5606,6 +5609,8 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                     pass
             else:
                 await app.send_message(user_id, err_ub, reply_markup=login_kb)
+            active_mirrors.pop(user_id, None)
+            await db.clear_bot_last_task(_get_bot_id_str(), user_id, "stopped")
             return
 
         await _update_status(
@@ -5614,6 +5619,8 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
             f"• Make sure the bot (@{bot_uname}) OR your logged-in userbot account is a **member / admin** in the source group!\n"
             f"• If it's a private group, add @{bot_uname} to the group or log in your account using `/login`."
         )
+        active_mirrors.pop(user_id, None)
+        await db.clear_bot_last_task(_get_bot_id_str(), user_id, "stopped")
         return
 
     # Update active mirror state with verified titles
@@ -5623,6 +5630,8 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
     else:
         active_mirrors[user_id] = {
             "running": True,
+            "cancelled": False,
+            "task": asyncio.current_task(),
             "skip_topic": False,
             "current_topic": "",
             "src_chat_id": src_chat_id,
@@ -6428,10 +6437,13 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
         except Exception:
             pass
     finally:
-        was_running = bool(active_mirrors.get(user_id, {}).get("running", True))
-        active_mirrors.pop(user_id, None)
-        if not was_interrupted_by_shutdown:
-            await db.clear_bot_last_task(_get_bot_id_str(), user_id, "completed" if was_running else "stopped")
+        cur_state = active_mirrors.get(user_id)
+        is_owner_task = isinstance(cur_state, dict) and cur_state.get("task") is asyncio.current_task()
+        was_running = bool(cur_state.get("running", True)) if is_owner_task else False
+        if is_owner_task:
+            active_mirrors.pop(user_id, None)
+            if not was_interrupted_by_shutdown:
+                await db.clear_bot_last_task(_get_bot_id_str(), user_id, "completed" if was_running else "stopped")
         if is_temp_userbot and userbot:
             try:
                 await userbot.stop()
@@ -7174,9 +7186,12 @@ async def run_channel_to_topics_mirror(
                 except Exception:
                     pass
 
-    was_running = bool(active_mirrors.get(user_id, {}).get("running", True))
-    active_mirrors.pop(user_id, None)
-    await db.clear_bot_last_task(_get_bot_id_str(), user_id, "completed" if was_running else "stopped")
+    cur_state = active_mirrors.get(user_id)
+    is_owner_task = isinstance(cur_state, dict) and cur_state.get("task") is asyncio.current_task()
+    was_running = bool(cur_state.get("running", True)) if is_owner_task else False
+    if is_owner_task:
+        active_mirrors.pop(user_id, None)
+        await db.clear_bot_last_task(_get_bot_id_str(), user_id, "completed" if was_running else "stopped")
 
     # Final summary card
     final_card = (
