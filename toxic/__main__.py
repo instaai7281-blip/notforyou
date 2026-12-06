@@ -374,23 +374,11 @@ async def auto_resume_last_task_on_boot():
     if not task_docs:
         return
 
-    # Sort newest first and resume ONLY the single most recent task on this bot!
+    # Resume the single latest interrupted task for EACH active user on this bot!
     task_docs.sort(key=lambda d: d.get("updated_at") or datetime.datetime.min, reverse=True)
-    latest_doc = task_docs[0]
-    for older_doc in task_docs[1:]:
-        try:
-            await clear_bot_last_task(bot_key, int(older_doc.get("user_id", 0)), "stopped")
-        except Exception:
-            pass
-    task_docs = [latest_doc]
 
     from toxic.modules.main import batch_active_loops, execute_batch
-    from toxic.modules.topic_mirror import active_mirrors, stop_all_active_mirrors, run_topic_mirror, run_channel_to_topics_mirror
-
-    # Stop any task that might have started during the 15s boot window
-    if any(batch_active_loops.values()) or active_mirrors:
-        print("[AutoResume] ⚠️ A task is already active on this bot. Skipping auto-resume to keep strictly 1 task.")
-        return
+    from toxic.modules.topic_mirror import active_mirrors, stop_user_active_mirror, run_topic_mirror, run_channel_to_topics_mirror
 
     for task_doc in task_docs:
         task_type = task_doc.get("task_type")
@@ -404,8 +392,8 @@ async def auto_resume_last_task_on_boot():
             print(f"[AutoResume] ⚠️ User {user_id} already has an active task. Skipping duplicate resume.")
             continue
 
-        # Explicitly stop any lingering state across the bot before resuming
-        stop_all_active_mirrors()
+        # Explicitly stop any lingering state for THIS user before resuming
+        stop_user_active_mirror(user_id)
         batch_active_loops[user_id] = False
 
         # Cleanly stop & mark the old progress card (above "I am restarted baby!") as stopped
@@ -525,11 +513,6 @@ async def smart_content_detector_loop():
 
     while True:
         try:
-            from toxic.modules.main import batch_active_loops
-            from toxic.modules.topic_mirror import active_mirrors
-            if active_mirrors or any(batch_active_loops.values()):
-                await asyncio.sleep(45)
-                continue
             sessions = await get_all_live_detect_sessions(bot_id=bot_key)
             for sess in sessions:
                 try:

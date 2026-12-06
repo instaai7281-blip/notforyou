@@ -5454,16 +5454,16 @@ async def topic_mirror_cmd(client, message):
 
 async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mirror_all_topics: bool = True, detected_topic_id: int = None, forced_tgt_topic_id: int = None, status_msg=None, force_sync: bool = False, src_start_id: int = None, src_end_id: int = None, is_auto_update: bool = False):
     """Core execution engine for topic mirroring with instant resume, rapid extraction, force sync, range support, and auto-update detection."""
-    # Enforce STRICTLY 1 Active Task on the entire bot: stop any older running mirror/batch immediately!
-    if active_mirrors:
-        print(f"[TopicMirror] 🛑 Stopping older active mirror(s) before starting new task for {user_id}...")
-        stop_all_active_mirrors()
+    # Enforce STRICTLY 1 Active Task Per User: stop any older running mirror/batch for THIS user immediately!
+    if user_id in active_mirrors:
+        print(f"[TopicMirror] 🛑 Stopping older active mirror for user {user_id} before starting new task...")
+        stop_user_active_mirror(user_id)
         await asyncio.sleep(1.5)
-        active_mirrors.clear()
+        active_mirrors.pop(user_id, None)
     try:
         from toxic.modules.main import batch_active_loops
-        for uid in list(batch_active_loops.keys()):
-            batch_active_loops[uid] = False
+        if user_id in batch_active_loops:
+            batch_active_loops[user_id] = False
     except Exception:
         pass
 

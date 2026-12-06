@@ -914,15 +914,10 @@ async def get_all_live_detect_sessions(bot_id: str = "default"):
 bot_runtime_db = db["bot_runtime_state"]
 
 async def save_bot_last_task(bot_id: str, task_type: str, user_id: int, params: dict):
-    """Marks any older running tasks on this bot as stopped and saves ONLY this latest task so strictly 1 task runs/resumes per bot."""
+    """Overwrites ONLY this user's slot on this bot so each user has 1 latest task and all active users resume on restart."""
     bot_key = str(bot_id or "default")
     uid = int(user_id)
     try:
-        # Stop all older running tasks on this bot so only 1 latest task exists
-        await bot_runtime_db.update_many(
-            {"bot_id": bot_key, "status": "running", "_id": {"$ne": f"last_task_{bot_key}_{uid}"}},
-            {"$set": {"status": "stopped", "updated_at": datetime.datetime.now()}}
-        )
         await bot_runtime_db.update_one(
             {"_id": f"last_task_{bot_key}_{uid}"},
             {"$set": {
