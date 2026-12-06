@@ -1700,7 +1700,7 @@ async def safe_edit_message(message, text, parse_mode=ParseMode.HTML, reply_mark
 
     for edit_attempt in range(1, 4):
         try:
-            await message.edit(capped_text, parse_mode=parse_mode, reply_markup=reply_markup)
+            await message.edit(capped_text, parse_mode=parse_mode, reply_markup=reply_markup, disable_web_page_preview=True)
             return message
         except Exception as e:
             err_s = str(e).upper()
@@ -6115,17 +6115,28 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                         cur_h = humanbytes(current)
                         tot_h = humanbytes(total)
 
+                        src_s = str(src_chat_id)
+                        if src_s.startswith("-100"):
+                            _cid_clean = src_s[4:]
+                            post_link = f"https://t.me/c/{_cid_clean}/{src_topic_id}/{msg.id}" if src_topic_id and int(src_topic_id) > 1 else f"https://t.me/c/{_cid_clean}/{msg.id}"
+                        elif src_s.lstrip("-").isdigit():
+                            _cid_clean = src_s.lstrip("-")
+                            post_link = f"https://t.me/c/{_cid_clean}/{msg.id}"
+                        else:
+                            post_link = f"https://t.me/{src_s.lstrip('@')}/{msg.id}"
+
                         file_status_card = (
-                            f"<blockquote><b>⚡️ 𝗫𝗧𝗥𝗔𝗖𝗧𝗜𝗡𝗚 𝗧𝗢𝗣𝗜𝗖𝗦...</b></blockquote>\n\n"
+                            f"<blockquote><b>⚡️ 𝗫𝗧𝗥𝗔𝗖𝗧𝗜𝗡𝗚 𝗧𝗢𝗣𝗜𝗖𝗦...</b></blockquote>\n"
+                            f"━━━━━━━━━━━━━━━\n"
                             f"📁 <b>Topic [{current_topic_index}/{total_topics_count}]:</b> <code>{topic_title}</code>\n"
-                            f"📥 <b>Target:</b> <code>{tgt_title}</code>\n\n"
-                            f"📊 <b>File Progress:</b> [{bar}] {pct}%\n"
-                            f"🔢 <b>Message:</b> <code>{idx}/{total_msgs_in_topic}</code>\n"
-                            f"📥 <b>Action:</b> {action_label} ({cur_h} / {tot_h})\n"
-                            f"🚀 <b>Speed:</b> <code>{speed_str}</code>\n"
-                            f"⏳ <b>ETA:</b> <code>{eta_str}</code>\n\n"
-                            f"✅ Downloaded: {overall_copied} | ⏩ Skipped: {overall_skipped}\n"
-                            f"❌ Failed: {overall_failed}"
+                            f"📥 <b>Target:</b> <code>{tgt_title}</code>\n"
+                            f"━━━━━━━━━━━━━━━\n"
+                            f"📊 <code>[{bar}]</code> <b>{pct}%</b>\n"
+                            f"🔢 <b>Message:</b> <code>{idx}/{total_msgs_in_topic}</code>  •  🔗 <a href='{post_link}'>Post #{msg.id}</a>\n"
+                            f"📥 <b>Action:</b> {action_label} (<code>{cur_h} / {tot_h}</code>)\n"
+                            f"🚀 <b>Speed:</b> <code>{speed_str}</code>  •  ⏳ <b>ETA:</b> <code>{eta_str}</code>\n"
+                            f"━━━━━━━━━━━━━━━\n"
+                            f"✅ <b>Done:</b> <code>{overall_copied}</code>  |  ⏩ <b>Skip:</b> <code>{overall_skipped}</code>  |  ❌ <b>Fail:</b> <code>{overall_failed}</code>"
                         )
                         await _update_status(file_status_card, reply_markup=control_kb)
 
@@ -6140,7 +6151,8 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                             break
 
                         try:
-                            userbot = await ensure_userbot_connected(userbot, user_id)
+                            if not userbot or not getattr(userbot, "is_connected", False):
+                                userbot = await ensure_userbot_connected(userbot, user_id)
                             is_gen = (src_topic_id == 1)
                             success, method, sent_msg_id = await transfer_single_message(
                                 userbot=userbot,
