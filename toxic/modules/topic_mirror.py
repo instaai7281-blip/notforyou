@@ -57,13 +57,16 @@ def is_any_mirror_running():
     return False, None, None
 
 def stop_user_active_mirror(user_id: int):
-    """Stops ONLY the calling user's active mirror task, completely isolated from other users."""
+    """Stops ONLY the calling user's active mirror task immediately (including cancelling any active download)."""
     state = active_mirrors.get(user_id)
     if not state:
         return False
     if isinstance(state, dict):
         state["running"] = False
         state["cancelled"] = True
+        t = state.get("task")
+        if t and isinstance(t, asyncio.Task) and not t.done() and t is not asyncio.current_task():
+            t.cancel()
         return True
     elif state is True:
         active_mirrors[user_id] = False
@@ -73,10 +76,18 @@ def stop_user_active_mirror(user_id: int):
 def stop_all_active_mirrors():
     """Cancels and stops all running mirror/extraction tasks across all users immediately."""
     stopped_count = 0
+    cur_t = None
+    try:
+        cur_t = asyncio.current_task()
+    except Exception:
+        pass
     for uid, state in list(active_mirrors.items()):
         if isinstance(state, dict):
             state["running"] = False
             state["cancelled"] = True
+            t = state.get("task")
+            if t and isinstance(t, asyncio.Task) and not t.done() and t is not cur_t:
+                t.cancel()
             stopped_count += 1
         elif state is True:
             active_mirrors[uid] = False
@@ -3207,15 +3218,26 @@ async def cancel_mirror_callback(_, query: CallbackQuery):
         tgt_title = None
         cur_topic = None
         if isinstance(state, dict):
-            state["running"] = False
-            state["cancelled"] = True
             src_chat_id = state.get("src_chat_id")
             tgt_chat_id = state.get("tgt_chat_id")
             src_title = state.get("src_title")
             tgt_title = state.get("tgt_title")
             cur_topic = state.get("current_topic")
-        else:
-            active_mirrors[req_uid] = False
+        stop_user_active_mirror(req_uid)
+        try:
+            await db.clear_bot_last_task(_get_bot_id_str(), req_uid, "stopped")
+        except Exception:
+            pass
+        try:
+            await query.message.edit_text(
+                "🛑 <b>Mirror Task Cancelled & Stopped!</b>\n"
+                "━━━━━━━━━━━━━━━\n"
+                "💾 Checkpoint safely saved in database.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None
+            )
+        except Exception:
+            pass
 
         if (not src_title or not tgt_title) and src_chat_id and tgt_chat_id:
             try:
@@ -5394,36 +5416,29 @@ async def topic_mirror_cmd(client, message):
 
 async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mirror_all_topics: bool = True, detected_topic_id: int = None, forced_tgt_topic_id: int = None, status_msg=None, force_sync: bool = False, src_start_id: int = None, src_end_id: int = None, is_auto_update: bool = False):
     """Core execution engine for topic mirroring with instant resume, rapid extraction, force sync, range support, and auto-update detection."""
-    # Enforce 1 Task Per User with Auto-Update Priority Pre-emption
-    user_running, u_state = is_user_mirror_running(user_id)
-    if user_running:
-        if is_auto_update:
-            print(f"[TopicMirror] ⚡ Auto-update triggered for user {user_id}. Pre-empting active task '{u_state.get('current_topic')}'...")
-            stop_user_active_mirror(user_id)
-            if status_msg:
-                try:
-                    await status_msg.edit("⚡ <b>Pre-empting running task to prioritize Scheduled Auto-Update...</b>", parse_mode=ParseMode.HTML)
-                except Exception:
-                    pass
-            # Allow active task loop to cleanly break and release resources
-            await asyncio.sleep(2.5)
-            active_mirrors.pop(user_id, None)
-        else:
-            cur_t = u_state.get("current_topic", "In progress") if u_state else "In progress"
-            busy_text = (
-                "<blockquote>⚠️ <b>Aapka Ek Task Already Chal Raha Hai</b></blockquote>\n\n"
-                "Aapke account par ek time par <b>sirf 1 task</b> chal sakta hai!\n\n"
-                f"📌 <b>Active Topic:</b> <code>{cur_t}</code>\n\n"
-                "👉 <i>Pehle is task ke complete hone ka wait karein, ya <code>/cancel</code> bhej kar use stop karein.</i>"
-            )
-            if status_msg:
-                try:
-                    await status_msg.edit(busy_text, parse_mode=ParseMode.HTML)
-                except Exception:
-                    pass
-            else:
-                await app.send_message(user_id, busy_text, parse_mode=ParseMode.HTML)
-            return
+    # Enforce STRICTLY 1 Active Task on the entire bot: stop any older running mirror/batch immediately!
+    if active_mirrors:
+        print(f"[TopicMirror] 🛑 Stopping older active mirror(s) before starting new task for {user_id}...")
+        stop_all_active_mirrors()
+        await asyncio.sleep(1.5)
+        active_mirrors.clear()
+    try:
+        from toxic.modules.main import batch_active_loops
+        for uid in list(batch_active_loops.keys()):
+            batch_active_loops[uid] = False
+    except Exception:
+        pass
+
+    # Register active_mirrors IMMEDIATELY before any async DB/userbot calls so no 2nd task can sneak in!
+    active_mirrors[user_id] = {
+        "running": True,
+        "cancelled": False,
+        "task": asyncio.current_task(),
+        "current_topic": "Initializing...",
+        "status_msg": status_msg,
+        "src_chat_id": src_chat_id,
+        "tgt_chat_id": tgt_chat_id,
+    }
 
     # Check Topic Mirror Authorization
     if await chk_mirror_user(user_id) != 0:
@@ -6398,9 +6413,14 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
 
 
     except asyncio.CancelledError:
-        was_interrupted_by_shutdown = True
-        print(f"[TopicMirror] Task interrupted by shutdown/restart; keeping Auto-Resume checkpoint active!")
-        raise
+        is_manual_cancel = bool((active_mirrors.get(user_id) or {}).get("cancelled", False))
+        if is_manual_cancel:
+            was_interrupted_by_shutdown = False
+            print(f"[TopicMirror] Task manually cancelled/preempted for {user_id}; clearing Auto-Resume.")
+        else:
+            was_interrupted_by_shutdown = True
+            print(f"[TopicMirror] Task interrupted by shutdown/restart; keeping Auto-Resume checkpoint active!")
+            raise
     except Exception as general_err:
         print(f"[TopicMirror] General error: {general_err}")
         try:
