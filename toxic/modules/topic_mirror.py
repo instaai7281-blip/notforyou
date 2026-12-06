@@ -2295,11 +2295,41 @@ async def transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_to
                     except Exception as ref_err:
                         print(f"[Transfer] Refetch fresh msg notice: {ref_err}")
 
-                temp_file = await dl_client.download_media(
+                # Stall-safe download: if 0 bytes progress for 90 seconds, abort hung socket and retry!
+                _dl_last_hb = [time.time()]
+                async def _stall_safe_prog(cur, tot):
+                    _dl_last_hb[0] = time.time()
+                    if _on_dl_prog:
+                        await _on_dl_prog(cur, tot)
+
+                async def _dl_watchdog(dl_task):
+                    while not dl_task.done():
+                        await asyncio.sleep(15)
+                        if (time.time() - _dl_last_hb[0]) > 90:
+                            print(f"[Transfer] ⚠️ Download stalled (>90s with 0 progress) for msg {msg.id}. Aborting & retrying...")
+                            dl_task.cancel()
+                            break
+
+                dl_coro = dl_client.download_media(
                     curr_msg,
                     file_name=f"{temp_dir}/",
-                    progress=_on_dl_prog
+                    progress=_stall_safe_prog
                 )
+                dl_task = asyncio.create_task(dl_coro)
+                wd_task = asyncio.create_task(_dl_watchdog(dl_task))
+                try:
+                    temp_file = await dl_task
+                except asyncio.CancelledError:
+                    # Distinguish between user/shutdown cancel vs 90s stall abort
+                    st_chk = active_mirrors.get(user_id, {})
+                    if (isinstance(st_chk, dict) and (not st_chk.get("running", True) or st_chk.get("cancelled", False))):
+                        raise
+                    if (time.time() - _dl_last_hb[0]) <= 90:
+                        raise
+                    temp_file = None
+                finally:
+                    if not wd_task.done():
+                        wd_task.cancel()
                 if temp_file and os.path.isfile(temp_file) and os.path.getsize(temp_file) > 0:
                     break
                 else:
@@ -3423,6 +3453,7 @@ async def list_topics_paginated_callback(_, query: CallbackQuery):
     if await chk_mirror_user(user_id) != 0:
         await query.answer("🔒 Topic Mirror Plan required!", show_alert=True)
         return
+    await query.answer()
     
     match = re.search(r"^tm_topics_(-?\d+)_(-?\d+)_(\d+)$", query.data)
     src_chat_id = int(match.group(1))
@@ -3451,7 +3482,7 @@ async def list_topics_paginated_callback(_, query: CallbackQuery):
             
     topic_items.sort(key=lambda x: x["src_id"])
     
-    PAGE_SIZE = 10
+    PAGE_SIZE = 15
     total_topics = len(topic_items)
     total_pages = max(1, math.ceil(total_topics / PAGE_SIZE))
     page = min(max(0, page), total_pages - 1)
@@ -3462,18 +3493,25 @@ async def list_topics_paginated_callback(_, query: CallbackQuery):
     
     keyboard = []
     for t in current_page_topics:
-        btn_text = f"📁 {t['title'][:25]}"
+        last_tag = f" (#{t['last_msg']})" if t['last_msg'] else ""
+        btn_text = f"📁 {t['title'][:24]}{last_tag}"
         keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"tm_topinfo_{src_chat_id}_{tgt_chat_id}_{t['src_id']}")])
         
-    # Pagination row
-    nav_row = []
-    if page > 0:
-        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"tm_topics_{src_chat_id}_{tgt_chat_id}_{page-1}"))
-    nav_row.append(InlineKeyboardButton(f"📄 {page+1}/{total_pages}", callback_data=f"tm_topics_{src_chat_id}_{tgt_chat_id}_{page}"))
-    if page < total_pages - 1:
-        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"tm_topics_{src_chat_id}_{tgt_chat_id}_{page+1}"))
-    if nav_row:
+    # Circular Pagination row: Prev is ALWAYS on the first page too (jumps straight to Last Page!)
+    if total_pages > 1:
+        prev_page = (page - 1) % total_pages
+        next_page = (page + 1) % total_pages
+        nav_row = [
+            InlineKeyboardButton("⬅️ Prev", callback_data=f"tm_topics_{src_chat_id}_{tgt_chat_id}_{prev_page}"),
+            InlineKeyboardButton(f"📄 {page+1}/{total_pages}", callback_data=f"tm_topics_{src_chat_id}_{tgt_chat_id}_{page}"),
+            InlineKeyboardButton("Next ➡️", callback_data=f"tm_topics_{src_chat_id}_{tgt_chat_id}_{next_page}")
+        ]
         keyboard.append(nav_row)
+        if total_pages > 2:
+            keyboard.append([
+                InlineKeyboardButton("⏮ First Page", callback_data=f"tm_topics_{src_chat_id}_{tgt_chat_id}_0"),
+                InlineKeyboardButton("⏭ Last Page", callback_data=f"tm_topics_{src_chat_id}_{tgt_chat_id}_{total_pages - 1}")
+            ])
     
     # Global Action buttons
     keyboard.append([
