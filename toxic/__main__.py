@@ -368,9 +368,14 @@ async def auto_resume_last_task_on_boot():
     from toxic.core.mongo.db import get_all_bot_last_tasks, clear_bot_last_task
     from toxic import app
 
-    await asyncio.sleep(15)
+    await asyncio.sleep(20)
     bot_key = str(getattr(toxic, "BOT_ID", None) or (app.me.id if getattr(app, "me", None) else "default"))
-    task_docs = await get_all_bot_last_tasks(bot_key)
+    try:
+        task_docs = await get_all_bot_last_tasks(bot_key)
+    except Exception as e:
+        print(f"[AutoResume] DB fetch error: {e}")
+        return
+    print(f"[AutoResume] Boot check for bot_key={bot_key}: found {len(task_docs)} interrupted task(s).")
     if not task_docs:
         return
 
@@ -386,6 +391,12 @@ async def auto_resume_last_task_on_boot():
         params = task_doc.get("params") or {}
         if not user_id:
             continue
+
+        # Warm up peer cache on fresh container so send_message / edit_message never fails with PeerIdInvalid
+        try:
+            await app.get_users(user_id)
+        except Exception:
+            pass
 
         # Ensure strictly 1 task per user on this bot
         if batch_active_loops.get(user_id) or (user_id in active_mirrors and active_mirrors[user_id].get("running")):
