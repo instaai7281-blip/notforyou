@@ -968,13 +968,13 @@ async def get_msg(userbot: TelegramClient, sender: int, edit_id: int, msg_link: 
         if not chat or not msg_id:
             return
 
-        # Check if the channel is protected
-        if chat in saved_channel_ids:
+        # Check if the channel is protected (for ALL users: Free, Paid, Premium, Batch, Single)
+        if is_channel_locked(chat):
             await _safe_edit_or_send(
                 app, sender, edit_id,
-                "This channel is protected by **@CrazyxDeveloper_Bot 🛡️**.\nKya Be... Hamara Hi Content Nikalega 🌝 Kahi Or Try Kar 😘"
+                "🛡️ **Channel Protected & Locked!**\nThis channel is locked by the Bot Owner (`@CrazyxDeveloper_Bot`) for **all users (Free & Premium)**."
             )
-            return
+            return False
 
 
         # Check if Direct Forward is enabled for public links
@@ -2138,15 +2138,51 @@ def load_user_data(user_id, key, default_value=None):
         print(f"Error loading {key}: {e}")
         return default_value
 
+def _normalize_lock_keys(val) -> set:
+    """Returns normalized representations of a chat ID or username for reliable lock matching."""
+    keys = set()
+    if val is None:
+        return keys
+    s = str(val).strip()
+    if not s:
+        return keys
+    low = s.lstrip("@").lower()
+    keys.add(low)
+    if s.lstrip("-").isdigit():
+        num_str = s.lstrip("-")
+        if num_str.startswith("100") and len(num_str) > 10:
+            bare = num_str[3:]
+            keys.add(bare)
+            keys.add(f"-100{bare}")
+        else:
+            keys.add(num_str)
+            keys.add(f"-100{num_str}")
+    return keys
+
 def load_saved_channel_ids():
     saved_channel_ids = set()
     try:
         # Retrieve channel IDs from MongoDB collection
         for channel_doc in collection.find({"channel_id": {"$exists": True}}):
-            saved_channel_ids.add(channel_doc["channel_id"])
+            saved_channel_ids.update(_normalize_lock_keys(channel_doc["channel_id"]))
+            if channel_doc.get("username"):
+                saved_channel_ids.update(_normalize_lock_keys(channel_doc["username"]))
     except Exception as e:
         print(f"Error loading saved channel IDs: {e}")
     return saved_channel_ids
+
+def is_channel_locked(chat_ref, chat_obj=None) -> bool:
+    """Checks if a channel/group is locked across all bots & user tiers (Free, Paid, Premium)."""
+    locked_keys = load_saved_channel_ids()
+    if not locked_keys:
+        return False
+    check_keys = _normalize_lock_keys(chat_ref)
+    if chat_obj is not None:
+        if getattr(chat_obj, "id", None):
+            check_keys.update(_normalize_lock_keys(chat_obj.id))
+        if getattr(chat_obj, "username", None):
+            check_keys.update(_normalize_lock_keys(chat_obj.username))
+    return bool(locked_keys & check_keys)
 
 def save_user_data(user_id, key, value):
     try:

@@ -4505,6 +4505,23 @@ async def run_single_link_mirror(
 
     userbot, is_temp_userbot = await get_working_userbot(user_id)
     src_client, src_chat, src_title, resolve_err = await resolve_source_chat_and_client(userbot, app, src_chat_id)
+    if src_client and src_chat:
+        from toxic.core.get_func import is_channel_locked
+        if is_channel_locked(src_chat_id, src_chat):
+            lock_msg = (
+                "🛡️ <b>Channel / Group Protected & Locked!</b>\n"
+                "━━━━━━━━━━━━━━━\n"
+                "This source channel is locked by the Bot Owner and <b>cannot be mirrored or extracted</b> by any user (Free, Paid, or Premium)."
+            )
+            if status_msg:
+                try:
+                    await status_msg.edit(lock_msg, parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+            else:
+                await app.send_message(user_id, lock_msg, parse_mode=ParseMode.HTML)
+            await db.clear_bot_last_task(_get_bot_id_str(), user_id, "stopped")
+            return
     if not src_client or not src_chat:
         bot_me = await app.get_me()
         bot_uname = bot_me.username or "this bot"
@@ -5657,6 +5674,19 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
             f"• Make sure the bot (@{bot_uname}) OR your logged-in userbot account is a **member / admin** in the source group!\n"
             f"• If it's a private group, add @{bot_uname} to the group or log in your account using `/login`."
         )
+        active_mirrors.pop(user_id, None)
+        await db.clear_bot_last_task(_get_bot_id_str(), user_id, "stopped")
+        return
+
+    # Universal Channel Lock Check (blocks Free, Paid, Premium & Mirror users across ALL bots!)
+    from toxic.core.get_func import is_channel_locked
+    if is_channel_locked(src_chat_id, src_chat):
+        lock_msg = (
+            "🛡️ <b>Channel / Group Protected & Locked!</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            "This source channel is locked by the Bot Owner and <b>cannot be mirrored or extracted</b> by any user (Free, Paid, or Premium)."
+        )
+        await _update_status(lock_msg)
         active_mirrors.pop(user_id, None)
         await db.clear_bot_last_task(_get_bot_id_str(), user_id, "stopped")
         return
@@ -6839,6 +6869,23 @@ async def run_channel_to_topics_mirror(
     )
     userbot, is_temp_userbot = await get_working_userbot(user_id)
     src_client, src_chat, src_title, resolve_err = await resolve_source_chat_and_client(userbot, app, src_chat_id)
+    if src_client and src_chat:
+        from toxic.core.get_func import is_channel_locked
+        if is_channel_locked(src_chat_id, src_chat):
+            lock_msg = (
+                "🛡️ <b>Channel / Group Protected & Locked!</b>\n"
+                "━━━━━━━━━━━━━━━\n"
+                "This source channel is locked by the Bot Owner and <b>cannot be mirrored or extracted</b> by any user (Free, Paid, or Premium)."
+            )
+            if status_msg:
+                try:
+                    await status_msg.edit(lock_msg, parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+            else:
+                await app.send_message(user_id, lock_msg, parse_mode=ParseMode.HTML)
+            await db.clear_bot_last_task(_get_bot_id_str(), user_id, "stopped")
+            return
     if not src_client or not src_chat:
         bot_me = await app.get_me()
         bot_uname = bot_me.username or "this bot"

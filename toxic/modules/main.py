@@ -792,3 +792,90 @@ async def stop_all_command(_, message):
         pass
 
     await message.reply("🛑 <b>[OWNER ACTION] All active tasks across all users have been stopped.</b>", parse_mode=ParseMode.HTML)
+
+
+def _parse_lock_target(raw_input: str):
+    """Parses a channel ID, @username, or t.me link into normalized target string/int."""
+    s = raw_input.strip().split("?")[0].rstrip("/")
+    if "t.me/c/" in s:
+        parts = [p for p in s.split("/") if p]
+        idx = parts.index("c")
+        if idx + 1 < len(parts) and parts[idx + 1].isdigit():
+            return int("-100" + parts[idx + 1])
+    elif "t.me/" in s or "telegram.me/" in s or "telegram.dog/" in s:
+        dom = "t.me/" if "t.me/" in s else "telegram.me/" if "telegram.me/" in s else "telegram.dog/"
+        parts = [p for p in s.split(dom)[1].split("/") if p]
+        if parts:
+            return parts[0].lstrip("@")
+    if s.lstrip("-").isdigit():
+        if s.startswith("-100"):
+            return int(s)
+        elif s.startswith("-"):
+            return int(s)
+        else:
+            return int("-100" + s)
+    return s.lstrip("@")
+
+
+@app.on_message(filters.command(["lock", "unlock", "locked"]) & filters.private)
+async def universal_channel_lock_cmd(client, message: Message):
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    owner_list = OWNER_ID if isinstance(OWNER_ID, list) else [OWNER_ID]
+    if user_id not in owner_list and str(user_id) not in [str(o) for o in owner_list]:
+        return await message.reply("⛔ Only Bot Owners can use `/lock`, `/unlock`, or `/locked`.")
+
+    cmd = (message.command[0] or "").lower()
+    from toxic.core.get_func import collection as lock_col, _normalize_lock_keys
+
+    if cmd == "locked":
+        docs = list(lock_col.find({"channel_id": {"$exists": True}}))
+        if not docs:
+            return await message.reply("🔓 **No channels/groups are currently locked.**")
+        lines = []
+        for idx, d in enumerate(docs, 1):
+            cid = d.get("channel_id")
+            uname = f" (@{d['username']})" if d.get("username") else ""
+            lines.append(f"{idx}. `{cid}`{uname}")
+        return await message.reply("🛡️ **Locked Channels / Groups (Global Across All Bots):**\n\n" + "\n".join(lines))
+
+    if len(message.command) < 2:
+        return await message.reply(f"⚠️ Usage: `/{cmd} <channel_id | @username | post_link>`")
+
+    target = _parse_lock_target(message.command[1])
+    resolved_id = target
+    resolved_uname = None
+    try:
+        chat_obj = await client.get_chat(target)
+        resolved_id = chat_obj.id
+        resolved_uname = getattr(chat_obj, "username", None)
+    except Exception:
+        pass
+
+    if cmd == "lock":
+        existing = lock_col.find_one({"channel_id": resolved_id})
+        if existing:
+            return await message.reply(f"🔒 `{resolved_id}` is **already locked** across all bots & users!")
+        doc = {"channel_id": resolved_id}
+        if resolved_uname:
+            doc["username"] = resolved_uname
+        lock_col.insert_one(doc)
+        uname_str = f" (@{resolved_uname})" if resolved_uname else ""
+        return await message.reply(
+            f"🛡️ **Channel / Group Locked Globally!**\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"🆔 **Target:** `{resolved_id}`{uname_str}\n"
+            f"🚫 Blocked for **ALL users** (Free, Paid, Premium, Mirror) across **ALL bots**!"
+        )
+    else:
+        keys = _normalize_lock_keys(target) | _normalize_lock_keys(resolved_id)
+        if resolved_uname:
+            keys |= _normalize_lock_keys(resolved_uname)
+        removed = 0
+        for d in list(lock_col.find({"channel_id": {"$exists": True}})):
+            d_keys = _normalize_lock_keys(d.get("channel_id")) | _normalize_lock_keys(d.get("username"))
+            if keys & d_keys:
+                lock_col.delete_one({"_id": d["_id"]})
+                removed += 1
+        if removed:
+            return await message.reply(f"🔓 **Unlocked `{target}`** ({removed} entry removed across all bots).")
+        return await message.reply(f"ℹ️ `{target}` was not in the locked list.")
