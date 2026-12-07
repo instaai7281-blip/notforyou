@@ -317,6 +317,29 @@ async def schedule_mirror_auto_updates():
                             except Exception:
                                 pass
 
+                        # Save any currently running task for THIS user into the queue so it auto-resumes right after Auto-Update finishes!
+                        try:
+                            from toxic.core.mongo.db import get_all_bot_last_tasks
+                            from toxic.core.task_queue import enqueue_task
+                            running_docs = await get_all_bot_last_tasks(bot_key)
+                            for rdoc in running_docs:
+                                r_uid = int(rdoc.get("user_id", 0))
+                                r_params = rdoc.get("params") or {}
+                                if r_uid == user_id:
+                                    # Skip queueing if it's the exact same group that Auto-Update is about to sync
+                                    if int(r_params.get("src_chat_id", 0)) == src_chat_id and int(r_params.get("tgt_chat_id", 0)) == tgt_chat_id:
+                                        continue
+                                    enqueue_task({
+                                        "task_type": rdoc.get("task_type"),
+                                        "user_id": r_uid,
+                                        "src_chat_id": int(r_params.get("src_chat_id", 0)),
+                                        "tgt_chat_id": int(r_params.get("tgt_chat_id", 0)),
+                                        "params": r_params,
+                                        "label": "Paused Manual Task (Restoring after Auto-Update)",
+                                    }, front=True)
+                        except Exception as q_err:
+                            print(f"[MirrorAutoScheduler] Queue save notice: {q_err}")
+
                         # Pre-empt and stop ALL currently running tasks on THIS bot first!
                         await _preempt_all_bot_tasks(reason=f"Scheduled Auto-Update ({src_title})")
 
@@ -533,10 +556,9 @@ async def smart_content_detector_loop():
                     if not src_chat_id or not tgt_chat_id or not user_id:
                         continue
 
-                    # Skip if user already has an active mirror running
+                    from toxic.modules.main import batch_active_loops
                     user_running, _ = is_user_mirror_running(user_id)
-                    if user_running:
-                        continue
+                    user_busy = user_running or bool(batch_active_loops.get(user_id))
 
                     last_msg_id = int(sess.get("last_msg_id", 0))
                     # Also check max last_msg_id across topics if top-level is 0
@@ -569,6 +591,32 @@ async def smart_content_detector_loop():
                     if latest_id > last_msg_id:
                         src_title = sess.get("src_title") or str(src_chat_id)
                         tgt_title = sess.get("tgt_title") or str(tgt_chat_id)
+                        sess_type = sess.get("session_type", "mirror")
+
+                        if user_busy:
+                            # User already has a task running (e.g. Manual Task or Group 1) — queue this group cleanly!
+                            from toxic.core.task_queue import enqueue_task, get_queue_count
+                            added = enqueue_task({
+                                "task_type": sess_type,
+                                "user_id": user_id,
+                                "src_chat_id": src_chat_id,
+                                "tgt_chat_id": tgt_chat_id,
+                                "params": {"src_chat_id": src_chat_id, "tgt_chat_id": tgt_chat_id, "mirror_all_topics": True, "is_auto_update": True},
+                                "label": f"{src_title} ➔ {tgt_title}",
+                            })
+                            if added:
+                                q_len = get_queue_count(user_id)
+                                print(f"[SmartDetector] 📥 Queued '{src_title}' (pos #{q_len}) because user {user_id} has an active task.")
+                                try:
+                                    await app.send_message(
+                                        user_id,
+                                        f"📡 **[SMART QUEUE]** New posts detected in `{src_title}` (`#{last_msg_id + 1}` ➔ `#{latest_id}`)\n"
+                                        f"⏳ Queued at **#{q_len}** — current task finish hote hi apne aap start ho jayega!"
+                                    )
+                                except Exception:
+                                    pass
+                            continue
+
                         print(f"[SmartDetector] 📡 New content detected in '{src_title}' (latest=#{latest_id} > checkpoint=#{last_msg_id})! Auto-extracting...")
                         notify_msg = None
                         try:
@@ -583,7 +631,6 @@ async def smart_content_detector_loop():
                         except Exception:
                             pass
 
-                        sess_type = sess.get("session_type", "mirror")
                         if sess_type == "c2t":
                             asyncio.create_task(run_channel_to_topics_mirror(
                                 user_id=user_id,
@@ -607,6 +654,82 @@ async def smart_content_detector_loop():
         except Exception as e:
             print(f"[SmartDetector] Loop error: {e}")
         await asyncio.sleep(45)
+
+
+async def smart_queue_worker_loop():
+    """Processes queued tasks (multi-group Live Auto-Detect & paused manual tasks) sequentially at 100% full speed."""
+    from toxic import app
+    from toxic.core.task_queue import get_queued_users, pop_next_task
+    from toxic.modules.main import batch_active_loops, execute_batch
+    from toxic.modules.topic_mirror import is_user_mirror_running, run_topic_mirror, run_channel_to_topics_mirror
+
+    print("[SmartQueue] Sequential Task Queue Worker started.")
+    await asyncio.sleep(25)
+    while True:
+        try:
+            for uid in get_queued_users():
+                user_running, _ = is_user_mirror_running(uid)
+                if user_running or batch_active_loops.get(uid):
+                    continue
+                next_task = pop_next_task(uid)
+                if not next_task:
+                    continue
+                t_type = next_task.get("task_type")
+                params = next_task.get("params") or {}
+                label = next_task.get("label") or t_type
+                print(f"[SmartQueue] ▶️ Starting next queued task for user {uid}: {label}")
+                notify_msg = None
+                try:
+                    notify_msg = await app.send_message(
+                        uid,
+                        f"▶️ **[SMART QUEUE] Starting Next Task**\n"
+                        f"━━━━━━━━━━━━━━━\n"
+                        f"📌 **Task:** `{label}`\n"
+                        f"⚡ Running at 100% full speed from saved checkpoint..."
+                    )
+                except Exception:
+                    pass
+
+                if t_type == "batch":
+                    orig_cs = int(params.get("cs", 1))
+                    orig_cl = int(params.get("cl", 1))
+                    cur_i = int(params.get("current_i", orig_cs))
+                    rem_cl = max(1, orig_cl - max(0, cur_i - orig_cs))
+                    asyncio.create_task(execute_batch(
+                        user_id=uid,
+                        base_url=params.get("base_url", ""),
+                        cs=cur_i,
+                        cl=rem_cl,
+                        is_tg_openmessage=bool(params.get("is_tg_openmessage", False)),
+                        freecheck=int(params.get("freecheck", 0)),
+                    ))
+                elif t_type == "c2t":
+                    asyncio.create_task(run_channel_to_topics_mirror(
+                        user_id=uid,
+                        src_chat_id=int(params.get("src_chat_id", next_task.get("src_chat_id", 0))),
+                        tgt_chat_id=int(params.get("tgt_chat_id", next_task.get("tgt_chat_id", 0))),
+                        src_start_id=params.get("src_start_id"),
+                        src_end_id=params.get("src_end_id"),
+                        status_msg=notify_msg,
+                        is_auto_update=bool(params.get("is_auto_update", False)),
+                    ))
+                else:
+                    asyncio.create_task(run_topic_mirror(
+                        user_id=uid,
+                        src_chat_id=int(params.get("src_chat_id", next_task.get("src_chat_id", 0))),
+                        tgt_chat_id=int(params.get("tgt_chat_id", next_task.get("tgt_chat_id", 0))),
+                        mirror_all_topics=bool(params.get("mirror_all_topics", True)),
+                        detected_topic_id=params.get("detected_topic_id"),
+                        forced_tgt_topic_id=params.get("forced_tgt_topic_id"),
+                        status_msg=notify_msg,
+                        force_sync=bool(params.get("force_sync", False)),
+                        src_start_id=params.get("src_start_id"),
+                        src_end_id=params.get("src_end_id"),
+                        is_auto_update=bool(params.get("is_auto_update", False)),
+                    ))
+        except Exception as e:
+            print(f"[SmartQueue] Worker error: {e}")
+        await asyncio.sleep(3)
 
 
 async def clean_contact_from_all_group_bios_on_boot():
@@ -748,6 +871,7 @@ Status: Running Successfully...
     asyncio.create_task(clean_contact_from_all_group_bios_on_boot())
     asyncio.create_task(smart_content_detector_loop())
     asyncio.create_task(smart_disk_cleaner_loop())
+    asyncio.create_task(smart_queue_worker_loop())
     # All background auto-discovery and scraping disabled on boot for zero idle overhead & instant manual response
     print("Bot ready for manual commands (Auto-background sync disabled on restart)...")
     await idle()
