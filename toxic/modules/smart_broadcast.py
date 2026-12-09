@@ -23,7 +23,7 @@ from pyrogram.enums import ChatType, ChatMemberStatus, ParseMode
 from pyrogram.errors import FloodWait, RPCError
 
 from toxic import app
-from config import OWNER_ID, MONGO_DB
+from config import OWNER_ID, MONGO_DB, LOG_GROUP
 from motor.motor_asyncio import AsyncIOMotorClient
 
 # ─── Independent MongoDB Collections ───
@@ -1260,6 +1260,69 @@ async def remove_sb_chat_cmd(client: Client, message: Message):
     except ValueError:
         await message.reply_text("❌ Invalid chat ID! Must be a negative integer (e.g. `-100...`).")
 
+# ─── Pending Payload Input State ───
+_PENDING_SB_PAYLOAD = {}
+
+@app.on_message(filters.all & ~filters.service, group=-10)
+async def smart_broadcast_payload_listener(client: Client, message: Message):
+    user_id = get_sender_id(message)
+    if not user_id or user_id not in _PENDING_SB_PAYLOAD:
+        return
+    pending = _PENDING_SB_PAYLOAD.get(user_id)
+    if not pending:
+        return
+    if time.time() - pending.get("ts", 0) > 300:
+        _PENDING_SB_PAYLOAD.pop(user_id, None)
+        return
+    if message.chat and message.chat.id != pending.get("chat_id"):
+        return
+    if not is_owner(user_id):
+        _PENDING_SB_PAYLOAD.pop(user_id, None)
+        return
+
+    _PENDING_SB_PAYLOAD.pop(user_id, None)
+
+    try:
+        if message.text and message.text.strip().lower() == "/cancel":
+            await message.reply_text("❌ **Payload setup cancelled.**")
+            await render_smart_broadcast_menu(client, message)
+        else:
+            target_msg = message.reply_to_message if message.reply_to_message else message
+            raw_text = ""
+            if getattr(target_msg, "text", None):
+                raw_text = target_msg.text.markdown if hasattr(target_msg.text, "markdown") else str(target_msg.text)
+            elif getattr(target_msg, "caption", None):
+                raw_text = target_msg.caption.markdown if hasattr(target_msg.caption, "markdown") else str(target_msg.caption)
+
+            saved_src_chat = target_msg.chat.id
+            saved_src_msg = target_msg.id
+            if LOG_GROUP:
+                try:
+                    log_copy = await target_msg.copy(int(LOG_GROUP))
+                    if log_copy and getattr(log_copy, "id", None):
+                        saved_src_chat = int(LOG_GROUP)
+                        saved_src_msg = log_copy.id
+                except Exception:
+                    pass
+
+            c_type = "media" if getattr(target_msg, "media", None) else "text"
+            await update_sb_config({
+                "source_chat_id": saved_src_chat,
+                "source_msg_id": saved_src_msg,
+                "source_bot_id": _get_sb_bot_key(),
+                "content_type": c_type,
+                "message_text": raw_text or ("Media Payload" if c_type == "media" else "")
+            })
+            await message.reply_text("✅ **Exact broadcast payload locked & saved for this bot!**")
+            await render_smart_broadcast_menu(client, message)
+    except Exception as e:
+        await message.reply_text(f"❌ **Failed to save broadcast payload:** `{e}`")
+    finally:
+        try:
+            message.stop_propagation()
+        except Exception:
+            pass
+
 # ─── Interactive Callback Handler ───
 @app.on_callback_query(filters.regex(r"^sb_"))
 async def smart_broadcast_callback(client: Client, callback_query: CallbackQuery):
@@ -1457,48 +1520,29 @@ async def smart_broadcast_callback(client: Client, callback_query: CallbackQuery
         await render_smart_broadcast_menu(client, callback_query)
 
     elif data == "sb_set_message":
-        await callback_query.message.delete()
-        ask = await client.ask(
-            user_id,
+        await callback_query.answer("📝 Send or reply to your broadcast message!")
+        _PENDING_SB_PAYLOAD[user_id] = {
+            "chat_id": callback_query.message.chat.id,
+            "ts": time.time()
+        }
+        prompt_text = (
             "📝 **Send or Reply to your broadcast message now!**\n\n"
-            "✨ Supports:\n"
+            "✨ **Supports:**\n"
             "• Plain/Formatted Text (Bold, Italic, Code, `> Blockquote`, Links)\n"
             "• Photos, Videos, GIFs/Animations, Documents, Audio, Voice\n"
             "• Direct reply to any existing message!\n\n"
-            "> Send /cancel to abort."
+            "> Send `/cancel` or click Cancel below to abort."
         )
-        if not ask or (ask.text and ask.text.strip().lower() == "/cancel"):
-            await ask.reply("Cancelled.")
-        else:
-            target_msg = ask.reply_to_message if ask.reply_to_message else ask
-            raw_text = ""
-            if getattr(target_msg, "text", None):
-                raw_text = target_msg.text.markdown if hasattr(target_msg.text, "markdown") else str(target_msg.text)
-            elif getattr(target_msg, "caption", None):
-                raw_text = target_msg.caption.markdown if hasattr(target_msg.caption, "markdown") else str(target_msg.caption)
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sb_cancel_payload")]])
+        try:
+            await callback_query.message.edit_text(prompt_text, reply_markup=cancel_kb)
+        except Exception:
+            await client.send_message(callback_query.message.chat.id, prompt_text, reply_markup=cancel_kb)
 
-            saved_src_chat = target_msg.chat.id
-            saved_src_msg = target_msg.id
-            # Mirror payload to LOG_GROUP if available so message_id is permanent & shared cleanly without PM ID collisions
-            if LOG_GROUP:
-                try:
-                    log_copy = await target_msg.copy(int(LOG_GROUP))
-                    if log_copy and getattr(log_copy, "id", None):
-                        saved_src_chat = int(LOG_GROUP)
-                        saved_src_msg = log_copy.id
-                except Exception:
-                    pass
-
-            c_type = "media" if getattr(target_msg, "media", None) else "text"
-            await update_sb_config({
-                "source_chat_id": saved_src_chat,
-                "source_msg_id": saved_src_msg,
-                "source_bot_id": _get_sb_bot_key(),
-                "content_type": c_type,
-                "message_text": raw_text or ("Media Payload" if c_type == "media" else "")
-            })
-            await ask.reply("✅ **Exact broadcast payload locked & saved for this bot!**")
-        await render_smart_broadcast_menu(client, ask)
+    elif data == "sb_cancel_payload":
+        _PENDING_SB_PAYLOAD.pop(user_id, None)
+        await callback_query.answer("Cancelled.")
+        await render_smart_broadcast_menu(client, callback_query)
 
     elif data == "sb_preview_msg":
         src_chat_id = cfg.get("source_chat_id")

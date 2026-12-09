@@ -1164,9 +1164,9 @@ async def resolve_source_chat_and_client(userbot, app, src_chat_id: int):
         except Exception:
             pass
 
-        # Step A: Direct get_chat with strict 4s timeout (also cache access_hash to MongoDB)
+        # Step A: Direct get_chat with 8s timeout (also cache access_hash to MongoDB)
         try:
-            chat = await asyncio.wait_for(client.get_chat(src_chat_id), timeout=4.0)
+            chat = await asyncio.wait_for(client.get_chat(src_chat_id), timeout=8.0)
             title = chat.title or str(src_chat_id)
             try:
                 peer = await client.resolve_peer(src_chat_id)
@@ -1182,10 +1182,10 @@ async def resolve_source_chat_and_client(userbot, app, src_chat_id: int):
             print(f"[TopicMirror] ✅ Resolved source chat via {client_name}: '{title}' ({src_chat_id})")
             return client, chat, title, None
         except Exception as err:
-            err_str = str(err)
+            err_str = str(err) or type(err).__name__
             if "AUTH_KEY_DUPLICATED" in err_str or "406" in err_str:
                 return None, None, None, "AUTH_KEY_DUPLICATED"
-            errors_encountered.append(f"{client_name}: {err}")
+            errors_encountered.append(f"{client_name}: {err_str}")
 
         # Skip GetDialogs for bot tokens (since Telegram forbids messages.GetDialogs on bots!)
         is_bot_client = False
@@ -1213,9 +1213,9 @@ async def resolve_source_chat_and_client(userbot, app, src_chat_id: int):
                         await client.storage.update_peers([(src_chat_id, acc_hash, "channel", None, None)])
                         res_ch = await asyncio.wait_for(client.invoke(raw.functions.channels.GetChannels(
                             id=[raw.types.InputChannel(channel_id=target_int, access_hash=acc_hash)]
-                        )), timeout=4.0)
+                        )), timeout=8.0)
                         if getattr(res_ch, "chats", None):
-                            chat = await asyncio.wait_for(client.get_chat(src_chat_id), timeout=4.0)
+                            chat = await asyncio.wait_for(client.get_chat(src_chat_id), timeout=8.0)
                             title = chat.title or str(src_chat_id)
                             print(f"[TopicMirror] ✅ Resolved source chat via cached MongoDB access_hash ({client_name}): '{title}'")
                             return client, chat, title, None
@@ -1241,7 +1241,7 @@ async def resolve_source_chat_and_client(userbot, app, src_chat_id: int):
                         limit=100,
                         hash=0,
                         folder_id=folder_id
-                    )), timeout=4.0)
+                    )), timeout=8.0)
                     chats_list = getattr(res, "chats", [])
                     if not chats_list:
                         break
@@ -1288,17 +1288,17 @@ async def resolve_source_chat_and_client(userbot, app, src_chat_id: int):
                     except Exception:
                         pass
                 try:
-                    chat = await asyncio.wait_for(client.get_chat(src_chat_id), timeout=4.0)
+                    chat = await asyncio.wait_for(client.get_chat(src_chat_id), timeout=8.0)
                     title = chat.title or str(src_chat_id)
                     print(f"[TopicMirror] ✅ Resolved & cached source chat via {client_name}: '{title}' ({src_chat_id})")
                     return client, chat, title, None
                 except Exception:
                     pass
         except Exception as warm_err:
-            warm_str = str(warm_err)
+            warm_str = str(warm_err) or type(warm_err).__name__
             if "AUTH_KEY_DUPLICATED" in warm_str or "406" in warm_str:
                 return None, None, None, "AUTH_KEY_DUPLICATED"
-            errors_encountered.append(f"{client_name}_warm: {warm_err}")
+            errors_encountered.append(f"{client_name}_warm: {warm_str}")
 
         # Step C: Fallback to fast get_dialogs check (capped at 300 dialogs with timeout)
         try:
@@ -1315,18 +1315,18 @@ async def resolve_source_chat_and_client(userbot, app, src_chat_id: int):
                             break
                     if count >= 300:
                         break
-            await asyncio.wait_for(_scan_diag(), timeout=8.0)
+            await asyncio.wait_for(_scan_diag(), timeout=15.0)
 
             if matched_id:
-                chat = await asyncio.wait_for(client.get_chat(matched_id), timeout=4.0)
+                chat = await asyncio.wait_for(client.get_chat(matched_id), timeout=8.0)
                 title = chat.title or str(matched_id)
                 print(f"[TopicMirror] ✅ Resolved source chat via {client_name} after pyrogram dialog warm: '{title}' ({matched_id})")
                 return client, chat, title, None
         except Exception as diag_err:
-            diag_str = str(diag_err)
+            diag_str = str(diag_err) or type(diag_err).__name__
             if "AUTH_KEY_DUPLICATED" in diag_str or "406" in diag_str:
                 return None, None, None, "AUTH_KEY_DUPLICATED"
-            errors_encountered.append(f"{client_name}_diag: {diag_err}")
+            errors_encountered.append(f"{client_name}_diag: {diag_str}")
 
         return None, None, None, None
 
@@ -1337,6 +1337,24 @@ async def resolve_source_chat_and_client(userbot, app, src_chat_id: int):
             return cl, chat, title, None
         if auth_err == "AUTH_KEY_DUPLICATED":
             return None, None, None, "AUTH_KEY_DUPLICATED"
+        # If userbot timed out (stalled MTProto socket), try rebuilding/reconnecting it once!
+        if any("TimeoutError" in e for e in errors_encountered):
+            try:
+                uid_hint = getattr(getattr(userbot, "me", None), "id", None)
+                print("[TopicMirror] ⚠️ Userbot socket timed out during resolve — attempting clean reconnect...")
+                try:
+                    await asyncio.wait_for(userbot.stop(), timeout=5.0)
+                except Exception:
+                    pass
+                await asyncio.sleep(1.0)
+                await asyncio.wait_for(userbot.start(), timeout=12.0)
+                cl, chat, title, auth_err = await _try_resolve(userbot, "userbot_reconnected")
+                if cl:
+                    return cl, chat, title, None
+                if auth_err == "AUTH_KEY_DUPLICATED":
+                    return None, None, None, "AUTH_KEY_DUPLICATED"
+            except Exception as rec_err:
+                errors_encountered.append(f"userbot_reconnect: {str(rec_err) or type(rec_err).__name__}")
 
     # 2. Secondary candidate: app (The Bot itself - added to source group/channel)
     if app:
