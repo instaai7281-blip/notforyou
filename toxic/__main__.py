@@ -802,36 +802,70 @@ async def clean_contact_from_all_group_bios_on_boot():
 
 
 async def telegram_connection_watchdog():
-    """Self-healing watchdog: detects dead TCP sockets / ConnectionResetError loops and auto-recovers without manual redeploy."""
+    """Self-healing watchdog: detects dead TCP sockets without false-restarting during heavy transfers."""
     import os
+    from pyrogram.errors import FloodWait
     from toxic import app
     consecutive_failures = 0
-    await asyncio.sleep(30)  # Grace period after boot
+    reconnect_failures = 0
+    await asyncio.sleep(60)  # Grace period after boot
     while True:
         try:
-            await asyncio.wait_for(app.get_me(), timeout=15)
+            await asyncio.wait_for(app.get_me(), timeout=30)
             if consecutive_failures > 0:
                 print("✅ [Watchdog] Telegram connection recovered!")
             consecutive_failures = 0
+            reconnect_failures = 0
+        except FloodWait as fw:
+            wait_s = int(getattr(fw, "value", 10)) + 2
+            print(f"⏳ [Watchdog] FloodWait ({wait_s}s) — connection is alive, sleeping...")
+            await asyncio.sleep(wait_s)
+            consecutive_failures = 0
+            continue
         except Exception as e:
+            # If Pyrogram still reports an active connection, don't aggressively kill ongoing transfers on a slow RPC
+            is_conn = bool(getattr(app, "is_connected", False))
             consecutive_failures += 1
-            print(f"⚠️ [Watchdog] Health check failed ({consecutive_failures}/2): {e}")
-            if consecutive_failures >= 2:
-                print("🔄 [Watchdog] Telegram socket stuck! Attempting clean reconnect...")
+            print(f"⚠️ [Watchdog] Health check notice ({consecutive_failures}/5, connected={is_conn}): {str(e) or type(e).__name__}")
+            if consecutive_failures >= 5 and not is_conn:
+                print("🔄 [Watchdog] Telegram socket disconnected! Attempting clean reconnect...")
                 try:
-                    await asyncio.wait_for(app.stop(), timeout=10)
+                    await asyncio.wait_for(app.stop(), timeout=15)
                 except Exception:
                     pass
-                await asyncio.sleep(2)
+                await asyncio.sleep(3)
                 try:
-                    await asyncio.wait_for(app.start(), timeout=20)
+                    await asyncio.wait_for(app.start(), timeout=30)
                     print("✅ [Watchdog] Clean reconnect succeeded!")
                     consecutive_failures = 0
+                    reconnect_failures = 0
                     continue
                 except Exception as rec_err:
-                    print(f"❌ [Watchdog] Reconnect failed ({rec_err}). Triggering clean process restart...")
-                    os._exit(1)
-        await asyncio.sleep(45)
+                    reconnect_failures += 1
+                    print(f"❌ [Watchdog] Reconnect attempt {reconnect_failures}/2 failed ({rec_err}).")
+                    if reconnect_failures >= 2:
+                        print("❌ [Watchdog] Persistent disconnect confirmed. Triggering clean process restart...")
+                        os._exit(1)
+            elif consecutive_failures >= 8:
+                # Even if is_connected=True, 8+ minutes of consecutive RPC failures means a frozen socket
+                print("🔄 [Watchdog] Socket unresponsive for 8 checks. Attempting clean reconnect...")
+                try:
+                    await asyncio.wait_for(app.stop(), timeout=15)
+                except Exception:
+                    pass
+                await asyncio.sleep(3)
+                try:
+                    await asyncio.wait_for(app.start(), timeout=30)
+                    print("✅ [Watchdog] Clean reconnect succeeded!")
+                    consecutive_failures = 0
+                    reconnect_failures = 0
+                    continue
+                except Exception as rec_err:
+                    reconnect_failures += 1
+                    if reconnect_failures >= 2:
+                        print(f"❌ [Watchdog] Reconnect failed ({rec_err}). Triggering clean process restart...")
+                        os._exit(1)
+        await asyncio.sleep(60)
 
 
 async def devggn_boot():
