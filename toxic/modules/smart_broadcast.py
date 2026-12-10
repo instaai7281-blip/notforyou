@@ -147,58 +147,9 @@ async def sync_all_broadcast_destinations():
 
         from toxic.core.mongo.db import add_joined_chat, get_all_broadcast_chats, get_auth_channels, get_log_channel
 
-        # 1. Discover dialogs from all active userbots & owner userbots (Telethon & Pyrogram)
-        userbots_to_scan = []
-        try:
-            from toxic.core.mongo.db import get_all_active_userbots
-            ubs = await get_all_active_userbots()
-            for ub in (ubs or []):
-                if ub and ub not in userbots_to_scan:
-                    userbots_to_scan.append(ub)
-        except Exception:
-            pass
-
-        try:
-            from toxic import pro_clients
-            for pc in (pro_clients or []):
-                if pc and pc not in userbots_to_scan:
-                    userbots_to_scan.append(pc)
-        except Exception:
-            pass
-
-        try:
-            from toxic.core.userbot_manager import get_or_create_userbot
-            owner_list = OWNER_ID if isinstance(OWNER_ID, list) else [OWNER_ID]
-            for oid in owner_list:
-                if not oid:
-                    continue
-                try:
-                    ub = await get_or_create_userbot(int(oid))
-                    if ub and ub not in userbots_to_scan:
-                        userbots_to_scan.append(ub)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
+        # Bot-only discovery: do NOT scan owner/user personal userbot dialogs!
+        # Only include chats where the bot itself (`app`) is added + auth/log/broadcast DB records.
         discovered_count = 0
-        for ub in userbots_to_scan:
-            try:
-                if not getattr(ub, "is_connected", False):
-                    try:
-                        await ub.start()
-                    except Exception:
-                        continue
-                async for dialog in ub.get_dialogs(limit=500):
-                    chat = dialog.chat
-                    if chat and chat.id < 0:
-                        c_type = "channel" if chat.type == ChatType.CHANNEL else "supergroup"
-                        title = chat.title or chat.username or f"Chat {chat.id}"
-                        await add_sb_destination(chat.id, title, c_type)
-                        await add_joined_chat(chat.id, title, chat_type=c_type)
-                        discovered_count += 1
-            except Exception as e:
-                print(f"[SmartBroadcast Sync] Userbot scan notice: {e}")
 
         # 2. Gather auth channels & log channels
         auth_channels_list = set()
@@ -669,15 +620,8 @@ async def execute_smart_broadcast_round(manual: bool = False, status_msg: Messag
         except Exception:
             pass
 
-    # Load all available userbots (from STRINGS and MongoDB sessions)
-    active_userbots = []
-    try:
-        from toxic.core.mongo.db import get_all_active_userbots
-        active_userbots = await get_all_active_userbots()
-    except Exception as e:
-        print(f"[SmartBroadcast] Failed to load userbots: {e}")
-
-    clients_pool = [app] + [ub for ub in active_userbots if getattr(ub, "is_connected", False)]
+    # Strictly send from the Bot (`app`) only — NEVER from userbot / owner account
+    clients_pool = [app]
 
     # 15 parallel workers for high-speed delivery without exceeding Telegram flood thresholds
     sem = asyncio.Semaphore(15)
@@ -700,10 +644,8 @@ async def execute_smart_broadcast_round(manual: bool = False, status_msg: Messag
 
         async with sem:
             current_chat_title[0] = title
-            # CRITICAL: If source message is in a positive PM chat_id (bot DM), ONLY `app` can read it!
-            # Letting a userbot copy_message from a positive user_id fetches a completely wrong random message from the userbot's DM!
-            is_pm_source = bool(src_chat_id and int(src_chat_id) > 0)
-            clients_to_try = [app] if (cid > 0 or is_pm_source) else clients_pool
+            # Always send strictly via the Bot (`app`) everywhere the bot is added
+            clients_to_try = [app]
 
             for client in clients_to_try:
                 if not getattr(client, "is_connected", True):
@@ -733,10 +675,12 @@ async def execute_smart_broadcast_round(manual: bool = False, status_msg: Messag
                             html_text = format_caption_to_html(msg_text)
                         except Exception:
                             pass
+                        send_pm = ParseMode.HTML if html_text else None
                         try:
                             sent_msg = await client.send_message(
                                 cid, 
-                                html_text or msg_text, 
+                                html_text or msg_text,
+                                parse_mode=send_pm,
                                 disable_web_page_preview=disable_preview
                             )
                         except Exception:
@@ -744,6 +688,7 @@ async def execute_smart_broadcast_round(manual: bool = False, status_msg: Messag
                                 sent_msg = await client.send_message(
                                     cid,
                                     html_text or msg_text,
+                                    parse_mode=send_pm,
                                     disable_web_page_preview=disable_preview,
                                     message_thread_id=1
                                 )
@@ -751,6 +696,7 @@ async def execute_smart_broadcast_round(manual: bool = False, status_msg: Messag
                                 sent_msg = await client.send_message(
                                     cid,
                                     html_text or msg_text,
+                                    parse_mode=send_pm,
                                     disable_web_page_preview=disable_preview,
                                     reply_to_message_id=1
                                 )
