@@ -1012,82 +1012,187 @@ async def give_premium_cmd_handler(client, message):
         await message.reply_text("Usage : /add user_id time (e.g., '1 day for days', '1 hour for hours', or '1 min for minutes', or '1 month for months' or '1 year for year')")
 
 
-@app.on_message(filters.command("transfer"))
-async def transfer_premium(client, message):
-    if len(message.command) == 2:
+async def _resolve_transfer_user(client, raw_arg: str):
+    """Resolves a numeric user ID or @username string to (int_user_id, mention_str)."""
+    arg = str(raw_arg or "").strip()
+    if not arg:
+        return None, None
+    if arg.lstrip("-").isdigit():
+        uid = int(arg)
+        mention = f"User (`{uid}`)"
         try:
-            new_user_id = int(message.command[1])
-        except ValueError:
-            await message.reply_text("❌ **Invalid user ID.** Please provide a numeric ID.")
-            return
+            u = await client.get_users(uid)
+            if u:
+                mention = u.mention
+        except Exception:
+            pass
+        return uid, mention
+    # Try @username resolution
+    try:
+        u = await client.get_users(arg.lstrip("@"))
+        if u and getattr(u, "id", None):
+            return int(u.id), u.mention
+    except Exception:
+        pass
+    return None, None
 
-        sender_user_id = message.from_user.id
-        
-        sender_mention = f"User (`{sender_user_id}`)"
-        new_mention = f"User (`{new_user_id}`)"
-        
-        try:
-            sender_user = await client.get_users(sender_user_id)
-            if sender_user:
-                sender_mention = sender_user.mention
-        except Exception:
-            pass
-            
-        try:
-            new_user = await client.get_users(new_user_id)
-            if new_user:
-                new_mention = new_user.mention
-        except Exception:
-            pass
-        
-        data = await plans_db.check_premium(sender_user_id)
-        
-        if data and data.get("_id"):
-            expiry = data.get("expire_date")  
-            
-            await plans_db.remove_premium(sender_user_id)
-            await plans_db.add_premium(new_user_id, expiry)
-            
-            expiry_str_in_ist = expiry.astimezone(pytz.timezone("Asia/Kolkata")).strftime(
-                "%d-%m-%Y %I:%M:%S %p"
-            )
-            time_zone = datetime.datetime.now(pytz.timezone("Asia/Kolkata"))
-            current_time = time_zone.strftime("%d-%m-%Y %I:%M:%S %p")
-            
+
+def _fmt_ist_expiry(expiry) -> str:
+    if not expiry:
+        return "Lifetime / Unlimited"
+    try:
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=pytz.utc)
+        return expiry.astimezone(pytz.timezone("Asia/Kolkata")).strftime("%d-%m-%Y %I:%M:%S %p")
+    except Exception:
+        return str(expiry)
+
+
+@app.on_message(filters.command(["transfer", "transferplan"]))
+async def transfer_premium(client, message):
+    caller = getattr(message, "from_user", None)
+    if not caller:
+        return
+    caller_id = caller.id
+    caller_is_admin = is_admin_or_owner(caller_id)
+
+    args = message.command[1:] if getattr(message, "command", None) else []
+    plan_filter = "all"
+    if args and args[-1].lower() in ("mirror", "normal", "standard", "premium", "all"):
+        kw = args.pop().lower()
+        if kw == "mirror":
+            plan_filter = "mirror"
+        elif kw in ("normal", "standard", "premium"):
+            plan_filter = "normal"
+
+    sender_user_id = caller_id
+    new_user_id = None
+    sender_mention = caller.mention or f"User (`{caller_id}`)"
+    new_mention = None
+
+    if len(args) == 0 and getattr(message, "reply_to_message", None) and getattr(message.reply_to_message, "from_user", None):
+        new_user_id = message.reply_to_message.from_user.id
+        new_mention = message.reply_to_message.from_user.mention or f"User (`{new_user_id}`)"
+    elif len(args) == 1:
+        new_user_id, new_mention = await _resolve_transfer_user(client, args[0])
+    elif len(args) >= 2:
+        if not caller_is_admin:
             await message.reply_text(
-                f"🔄 ⚡ **XTRACTOR BOT PRO** ⚡ 🔄\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🔄 **PREMIUM PLAN TRANSFERRED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"👤 **From:** {sender_mention}\n"
-                f"👤 **To:** {new_mention}\n"
-                f"📅 **Transferred:** `{current_time}` (IST)\n"
-                f"⏳ **Expiry:** `{expiry_str_in_ist}` (IST)\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"✨ ⚝_"
+                "🔒 **Only Bot Owner/Admin can transfer another user's plan.**\n\n"
+                "**Your Usage:** `/transfer <new_user_id>`"
             )
-            
-            try:
-                await client.send_message(
-                    chat_id=new_user_id,
-                    text=(
-                        f"🎉 **PREMIUM PLAN RECEIVED** 🎉\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"👋 Hey {new_mention},\n"
-                        f"A premium subscription has been transferred to you!\n\n"
-                        f"🛡️ **From:** {sender_mention}\n"
-                        f"📅 **Date:** `{current_time}` (IST)\n"
-                        f"⏳ **Expiry:** `{expiry_str_in_ist}` (IST)\n"
-                        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                        f"🚀 _Enjoy the unlimited speed and features!_"
-                    )
-                )
-            except Exception:
-                pass
-        else:
-            await message.reply_text("⚠️ **You are not a Premium user!**\n\nOnly Premium users can transfer their plans.")
+            return
+        sender_user_id, sender_mention = await _resolve_transfer_user(client, args[0])
+        new_user_id, new_mention = await _resolve_transfer_user(client, args[1])
     else:
-        await message.reply_text("⚠️ **Usage:** /transfer user_id\n\nReplace `user_id` with the new user's ID.")
+        usage_txt = (
+            "⚠️ **Usage:**\n"
+            "• `/transfer <new_user_id>` — Apna active plan (Normal / Mirror / Both) nayi ID me transfer karein\n"
+            "• `/transfer <new_user_id> mirror` — Sirf Topic Mirror plan transfer karein\n"
+            "• `/transfer <new_user_id> normal` — Sirf Normal Premium transfer karein"
+        )
+        if caller_is_admin:
+            usage_txt += (
+                "\n\n👑 **Admin / Owner Usage:**\n"
+                "• `/transfer <old_user_id> <new_user_id>` — Kisi bhi user ka plan uski dusri ID me transfer karein\n"
+                "• `/transfer <old_user_id> <new_user_id> mirror` — Sirf Mirror plan transfer karein"
+            )
+        await message.reply_text(usage_txt)
+        return
+
+    if not sender_user_id or not new_user_id:
+        await message.reply_text("❌ **Invalid User ID or @username!** Please provide a valid numeric Telegram ID (or reachable @username).")
+        return
+
+    if int(sender_user_id) == int(new_user_id):
+        await message.reply_text("❌ **Source and target user IDs cannot be the same!**")
+        return
+
+    std_data = await plans_db.check_premium(sender_user_id) if plan_filter in ("all", "normal") else None
+    mir_data = await plans_db.check_mirror_premium(sender_user_id) if plan_filter in ("all", "mirror") else None
+
+    has_std = bool(std_data and std_data.get("_id") is not None)
+    has_mir = bool(mir_data and mir_data.get("_id") is not None)
+
+    if not has_std and not has_mir:
+        if sender_user_id == caller_id:
+            await message.reply_text("⚠️ **No active Premium or Topic Mirror plan found on your account!**")
+        else:
+            await message.reply_text(f"⚠️ **No active Premium or Topic Mirror plan found for user `{sender_user_id}`!**")
+        return
+
+    transferred_lines = []
+    # Transfer Standard Premium safely (write target first, then remove source)
+    if has_std:
+        std_expiry = std_data.get("expire_date")
+        existing_tgt_std = await plans_db.check_premium(new_user_id)
+        final_std_exp = std_expiry
+        if existing_tgt_std and existing_tgt_std.get("expire_date") and std_expiry:
+            if existing_tgt_std["expire_date"] > std_expiry:
+                final_std_exp = existing_tgt_std["expire_date"]
+        await plans_db.add_premium(new_user_id, final_std_exp)
+        await plans_db.remove_premium(sender_user_id)
+        transferred_lines.append(f"💎 **Standard Premium:** Expiry `{_fmt_ist_expiry(final_std_exp)}` (IST)")
+
+    # Transfer Topic Mirror Plan safely (write target first, then remove source)
+    if has_mir:
+        mir_expiry = mir_data.get("expire_date")
+        existing_tgt_mir = await plans_db.check_mirror_premium(new_user_id)
+        final_mir_exp = mir_expiry
+        if existing_tgt_mir and existing_tgt_mir.get("expire_date") and mir_expiry:
+            if existing_tgt_mir["expire_date"] > mir_expiry:
+                final_mir_exp = existing_tgt_mir["expire_date"]
+        await plans_db.add_mirror_premium(new_user_id, final_mir_exp)
+        await plans_db.remove_mirror_premium(sender_user_id)
+        transferred_lines.append(f"🎛️ **Topic Mirror Plan:** Expiry `{_fmt_ist_expiry(final_mir_exp)}` (IST)")
+
+    plans_db.invalidate_plans_cache()
+    current_time = datetime.datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%d-%m-%Y %I:%M:%S %p")
+    plans_summary = "\n".join(transferred_lines)
+
+    await message.reply_text(
+        f"🔄 ⚡ **XTRACTOR BOT PRO** ⚡ 🔄\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"✅ **PLAN TRANSFERRED SUCCESSFULLY**\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 **From:** {sender_mention} (`{sender_user_id}`)\n"
+        f"👤 **To:** {new_mention} (`{new_user_id}`)\n"
+        f"📅 **Transferred:** `{current_time}` (IST)\n\n"
+        f"{plans_summary}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    )
+
+    try:
+        await client.send_message(
+            chat_id=new_user_id,
+            text=(
+                f"🎉 **SUBSCRIPTION PLAN RECEIVED** 🎉\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"👋 Hey {new_mention},\n"
+                f"Your subscription plan has been transferred to this account!\n\n"
+                f"🛡️ **From:** {sender_mention} (`{sender_user_id}`)\n"
+                f"📅 **Date:** `{current_time}` (IST)\n\n"
+                f"{plans_summary}\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"🚀 _Enjoy full speed & features!_"
+            )
+        )
+    except Exception:
+        pass
+
+    if caller_is_admin and sender_user_id != caller_id:
+        try:
+            await client.send_message(
+                chat_id=sender_user_id,
+                text=(
+                    f"🔄 **PLAN TRANSFERRED BY ADMIN**\n"
+                    f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"Your subscription has been moved to {new_mention} (`{new_user_id}`).\n\n"
+                    f"{plans_summary}"
+                )
+            )
+        except Exception:
+            pass
 
 
 async def premium_remover():
