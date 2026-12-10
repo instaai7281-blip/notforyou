@@ -842,10 +842,7 @@ async def telegram_connection_watchdog():
                     continue
                 except Exception as rec_err:
                     reconnect_failures += 1
-                    print(f"❌ [Watchdog] Reconnect attempt {reconnect_failures}/2 failed ({rec_err}).")
-                    if reconnect_failures >= 2:
-                        print("❌ [Watchdog] Persistent disconnect confirmed. Triggering clean process restart...")
-                        os._exit(1)
+                    print(f"❌ [Watchdog] Reconnect attempt {reconnect_failures} failed ({rec_err}). Will retry on next cycle without killing process.")
             elif consecutive_failures >= 8:
                 # Even if is_connected=True, 8+ minutes of consecutive RPC failures means a frozen socket
                 print("🔄 [Watchdog] Socket unresponsive for 8 checks. Attempting clean reconnect...")
@@ -862,9 +859,7 @@ async def telegram_connection_watchdog():
                     continue
                 except Exception as rec_err:
                     reconnect_failures += 1
-                    if reconnect_failures >= 2:
-                        print(f"❌ [Watchdog] Reconnect failed ({rec_err}). Triggering clean process restart...")
-                        os._exit(1)
+                    print(f"❌ [Watchdog] Reconnect failed ({rec_err}). Keeping process alive and retrying next cycle.")
         await asyncio.sleep(60)
 
 
