@@ -1260,10 +1260,82 @@ async def remove_sb_chat_cmd(client: Client, message: Message):
     except ValueError:
         await message.reply_text("❌ Invalid chat ID! Must be a negative integer (e.g. `-100...`).")
 
-# ─── Pending Payload Input State ───
+# ─── Pending Payload Input State & Shared Saver ───
 _PENDING_SB_PAYLOAD = {}
 
-@app.on_message(filters.all & ~filters.service, group=-10)
+async def save_sb_payload_from_message(target_msg: Message, override_text: str = None):
+    """Extracts text/media/reply payload and saves it cleanly into Smart Broadcast config."""
+    raw_text = ""
+    if override_text is not None:
+        raw_text = override_text
+    elif getattr(target_msg, "text", None):
+        raw_text = target_msg.text.markdown if hasattr(target_msg.text, "markdown") else str(target_msg.text)
+    elif getattr(target_msg, "caption", None):
+        raw_text = target_msg.caption.markdown if hasattr(target_msg.caption, "markdown") else str(target_msg.caption)
+
+    saved_src_chat = target_msg.chat.id
+    saved_src_msg = target_msg.id
+    if LOG_GROUP and override_text is None:
+        try:
+            log_copy = await target_msg.copy(int(LOG_GROUP))
+            if log_copy and getattr(log_copy, "id", None):
+                saved_src_chat = int(LOG_GROUP)
+                saved_src_msg = log_copy.id
+        except Exception as lg_err:
+            print(f"[SmartBroadcast] LOG_GROUP mirror skipped: {lg_err}")
+
+    c_type = "text" if override_text is not None else ("media" if getattr(target_msg, "media", None) else "text")
+    update_fields = {
+        "source_chat_id": None if override_text is not None else saved_src_chat,
+        "source_msg_id": None if override_text is not None else saved_src_msg,
+        "source_bot_id": _get_sb_bot_key(),
+        "content_type": c_type,
+        "message_text": raw_text or ("Media Payload" if c_type == "media" else "")
+    }
+    await update_sb_config(update_fields)
+    print(f"[SmartBroadcast] ✅ Payload saved: type={c_type}, src_chat={update_fields['source_chat_id']}, src_msg={update_fields['source_msg_id']}")
+
+
+@app.on_message(filters.command(["setpayload", "setmsg", "sbset", "setbcast"]), group=-99)
+async def smart_broadcast_setpayload_cmd(client: Client, message: Message):
+    user_id = get_sender_id(message)
+    if not is_owner(user_id):
+        await message.reply_text("❌ **Access Denied:** Only the bot owner/admin can set broadcast payload.")
+        message.stop_propagation()
+        return
+
+    _PENDING_SB_PAYLOAD.pop(user_id, None)
+    if message.reply_to_message:
+        await save_sb_payload_from_message(message.reply_to_message)
+        await message.reply_text("✅ **Broadcast payload saved from replied message!**")
+        await render_smart_broadcast_menu(client, message)
+        message.stop_propagation()
+        return
+
+    parts = message.text.split(None, 1) if message.text else []
+    if len(parts) >= 2 and parts[1].strip():
+        await save_sb_payload_from_message(message, override_text=parts[1].strip())
+        await message.reply_text("✅ **Broadcast text payload saved!**")
+        await render_smart_broadcast_menu(client, message)
+        message.stop_propagation()
+        return
+
+    _PENDING_SB_PAYLOAD[user_id] = {
+        "chat_id": message.chat.id,
+        "ts": time.time()
+    }
+    cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sb_cancel_payload")]])
+    await message.reply_text(
+        "📝 **Send or Reply to your broadcast message now!**\n\n"
+        "• Send any Text, Invite Links (`t.me/+...`), Photo, Video, GIF, Document, Audio, or Voice\n"
+        "• Or reply to any existing message with `/setpayload`\n\n"
+        "> Send `/cancel` or click Cancel below to abort.",
+        reply_markup=cancel_kb
+    )
+    message.stop_propagation()
+
+
+@app.on_message(~filters.service, group=-99)
 async def smart_broadcast_payload_listener(client: Client, message: Message):
     user_id = get_sender_id(message)
     if not user_id or user_id not in _PENDING_SB_PAYLOAD:
@@ -1288,44 +1360,27 @@ async def smart_broadcast_payload_listener(client: Client, message: Message):
             await render_smart_broadcast_menu(client, message)
         else:
             target_msg = message.reply_to_message if message.reply_to_message else message
-            raw_text = ""
-            if getattr(target_msg, "text", None):
-                raw_text = target_msg.text.markdown if hasattr(target_msg.text, "markdown") else str(target_msg.text)
-            elif getattr(target_msg, "caption", None):
-                raw_text = target_msg.caption.markdown if hasattr(target_msg.caption, "markdown") else str(target_msg.caption)
-
-            saved_src_chat = target_msg.chat.id
-            saved_src_msg = target_msg.id
-            if LOG_GROUP:
-                try:
-                    log_copy = await target_msg.copy(int(LOG_GROUP))
-                    if log_copy and getattr(log_copy, "id", None):
-                        saved_src_chat = int(LOG_GROUP)
-                        saved_src_msg = log_copy.id
-                except Exception:
-                    pass
-
-            c_type = "media" if getattr(target_msg, "media", None) else "text"
-            await update_sb_config({
-                "source_chat_id": saved_src_chat,
-                "source_msg_id": saved_src_msg,
-                "source_bot_id": _get_sb_bot_key(),
-                "content_type": c_type,
-                "message_text": raw_text or ("Media Payload" if c_type == "media" else "")
-            })
+            await save_sb_payload_from_message(target_msg)
             await message.reply_text("✅ **Exact broadcast payload locked & saved for this bot!**")
             await render_smart_broadcast_menu(client, message)
     except Exception as e:
+        print(f"[SmartBroadcast] Payload listener error: {e}")
         await message.reply_text(f"❌ **Failed to save broadcast payload:** `{e}`")
-    finally:
-        try:
-            message.stop_propagation()
-        except Exception:
-            pass
+    message.stop_propagation()
 
 # ─── Interactive Callback Handler ───
 @app.on_callback_query(filters.regex(r"^sb_"))
 async def smart_broadcast_callback(client: Client, callback_query: CallbackQuery):
+    try:
+        await _handle_smart_broadcast_callback(client, callback_query)
+    except Exception as cb_err:
+        print(f"[SmartBroadcast Callback Error] data={getattr(callback_query, 'data', None)}: {cb_err}")
+        try:
+            await callback_query.answer(f"❌ Error: {str(cb_err)[:160]}", show_alert=True)
+        except Exception:
+            pass
+
+async def _handle_smart_broadcast_callback(client: Client, callback_query: CallbackQuery):
     user_id = callback_query.from_user.id
     if not is_owner(user_id):
         await callback_query.answer("❌ Access Denied!", show_alert=True)
