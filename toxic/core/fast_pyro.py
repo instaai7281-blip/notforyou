@@ -299,6 +299,53 @@ def patch_pyrogram_downloader():
     Client.get_file = optimized_get_file
     print("[FastPyro] Patched Pyrogram get_file chunk_size to 512KB for zero-floodwait downloads.")
 
+    # Patch Session.stop and Session.restart to prevent RuntimeError during concurrent/dead TCP stream shutdown
+    orig_session_stop = Session.stop
+    orig_session_restart = Session.restart
+
+    async def safe_session_stop(self):
+        try:
+            await orig_session_stop(self)
+        except (RuntimeError, asyncio.CancelledError, OSError, Exception) as stop_err:
+            log.debug(f"[FastPyro] Suppressed Session.stop error during cleanup: {type(stop_err).__name__}: {stop_err}")
+            for task_attr in ("recv_task", "ping_task"):
+                t = getattr(self, task_attr, None)
+                if t and not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except BaseException:
+                        pass
+            conn = getattr(self, "connection", None)
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            try:
+                self.is_started.clear()
+            except Exception:
+                pass
+
+    async def safe_session_restart(self):
+        lock = getattr(self, "_fastpyro_restart_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._fastpyro_restart_lock = lock
+        async with lock:
+            try:
+                await safe_session_stop(self)
+                await self.start()
+            except (RuntimeError, OSError, asyncio.TimeoutError) as rest_err:
+                log.warning(f"[FastPyro] Session.restart recovered from {type(rest_err).__name__}: {rest_err}. Retrying cleanly...")
+                await safe_session_stop(self)
+                await asyncio.sleep(1.0)
+                await self.start()
+
+    Session.stop = safe_session_stop
+    Session.restart = safe_session_restart
+    print("[FastPyro] Patched Pyrogram Session.stop & Session.restart for RuntimeError-free reconnects.")
+
 
 async def download_chunk(client, dc_id, file_id, offset, limit):
     return await client.get_file_chunk(dc_id, file_id, offset, limit)
