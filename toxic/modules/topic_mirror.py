@@ -1408,14 +1408,15 @@ async def get_all_source_forum_topics(client, src_chat_id: int, fallback_client=
                         continue
                     seen_ids.add(tid)
                     new_found += 1
+                    top_msg = getattr(t, "top_message", 0) or 0
                     source_topics.append({
                         "id": tid,
                         "title": getattr(t, "title", f"Topic {tid}") or f"Topic {tid}",
                         "icon_color": getattr(t, "icon_color", None),
-                        "icon_emoji_id": getattr(t, "icon_emoji_id", None)
+                        "icon_emoji_id": getattr(t, "icon_emoji_id", None),
+                        "top_message": int(top_msg)
                     })
                     offset_date = getattr(t, "date", offset_date)
-                    top_msg = getattr(t, "top_message", 0)
                     offset_id = top_msg if top_msg else tid
                     offset_topic = tid
                 if new_found == 0:
@@ -5863,6 +5864,8 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
             if not source_topics:
                 source_topics = [{"id": detected_topic_id, "title": f"Topic {detected_topic_id}", "icon_color": None, "icon_emoji_id": None}]
 
+        topic_top_msgs = {t["id"]: int(t.get("top_message", 0) or 0) for t in source_topics}
+
         if not source_topics:
             source_topics = [{"id": 1, "title": "General", "icon_color": None, "icon_emoji_id": None}]
 
@@ -6049,43 +6052,67 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                 print(f"[TopicMirror] Topic '{topic_title}' → checkpoint: {saved_checkpoint}, target topic: {tgt_topic_id}, force_sync: {force_sync}")
 
                 # Rapidly fetch messages for this topic with checkpoint cutoff
-                if src_start_id is not None and src_start_id > 0:
-                    effective_start = max(0, src_start_id - 1)
-                else:
-                    effective_start = saved_checkpoint
-
-                # Step A: Scan target topic FIRST (fast 200-msg scan if resuming from checkpoint, else full scan)
-                scan_cap = 200 if saved_checkpoint > 0 else 1500
-                synced_caption_ids, synced_signatures, target_content_count = await scan_target_topic_content_ids(app, userbot, tgt_chat_id, tgt_topic_id, max_limit=scan_cap)
-                
-                # A target topic is genuinely EMPTY if there are 0 content messages and 0 media signatures in it on Telegram
-                target_empty = (target_content_count == 0 and len(synced_caption_ids) == 0 and len(synced_signatures) == 0)
-
-                # Step B: Determine effective start checkpoint (Strict Continuation Guard)
                 if force_sync:
-                    print(f"[TopicMirror] Force sync requested for topic {tgt_topic_id}. Starting from post 0.")
                     effective_start = 0
                 elif src_start_id is not None and src_start_id > 0:
                     effective_start = max(0, src_start_id - 1)
-                elif saved_checkpoint > 0:
-                    # STRICT CONTINUATION: If MongoDB has a saved checkpoint, ALWAYS resume from it!
-                    # Never re-upload from 0 on bot restart, preventing double uploads!
-                    print(f"[TopicMirror] Resuming topic '{topic_title}' strictly from saved checkpoint #{saved_checkpoint}")
-                    effective_start = saved_checkpoint
-                elif target_empty:
-                    print(f"[TopicMirror] Target topic {tgt_topic_id} is brand new (0 messages). Starting from post 0.")
-                    effective_start = 0
                 else:
-                    effective_start = 0
+                    effective_start = saved_checkpoint
 
-                # Step C: Fetch messages for topic
-                # min_msg_id=effective_start guarantees only newer messages > effective_start are fetched from source
+                # ⚡ INSTANT ZERO-API FAST-SKIP:
+                # If Telegram GetForumTopics top_message <= effective_start, there are 0 new messages!
+                # Skip IMMEDIATELY in <1ms without scanning target or fetching source history!
+                src_top_msg = topic_top_msgs.get(src_topic_id, 0)
+                if not force_sync and effective_start > 0 and src_top_msg > 0 and src_top_msg <= effective_start:
+                    print(f"[TopicMirror] ⚡ Instant Fast-Skip '{topic_title}': top_message #{src_top_msg} <= checkpoint #{effective_start}")
+                    now_skip = time.time()
+                    if current_topic_index == total_topics_count or (now_skip - last_skip_ui_time >= 3.5):
+                        last_skip_ui_time = now_skip
+                        up_to_date_text = (
+                            f"<blockquote><b>⚡ 𝕏𝕥𝕣𝕒𝕔𝕥𝕚𝕟𝕘 𝕋𝕠𝕡𝕚𝕔𝕤...</b></blockquote>\n\n"
+                            f"📁 <b>Topic [{current_topic_index}/{total_topics_count}]:</b> <code>{topic_title}</code>\n"
+                            f"📥 <b>Target:</b> <code>{tgt_title}</code>\n\n"
+                            f"📊 <b>Progress:</b> [▰▰▰▰▰▰▰▰▰▰] 100%\n"
+                            f"🔢 <b>Status:</b> <code>Already up-to-date (Fast Skip ⚡)</code>\n"
+                            f"🚀 <b>Speed:</b> <code>Instant ⚡</code>\n"
+                            f"⏳ <b>ETA:</b> <code>00:00:00</code>\n\n"
+                            f"✅ Downloaded: {overall_copied} | ⏩ Skipped: {overall_skipped}\n"
+                            f"❌ Failed: {overall_failed}"
+                        )
+                        await _update_status(up_to_date_text, reply_markup=control_kb)
+                    continue
+
+                # Step A: Fetch ONLY new source messages > effective_start FIRST
                 all_topic_messages = await fetch_all_messages_for_topic(src_client, src_chat_id, src_topic_id, min_msg_id=effective_start, fallback_client=userbot if src_client != userbot else app)
-                
+
                 if src_end_id and src_end_id > 0:
                     messages_to_copy = [m for m in all_topic_messages if m.id > effective_start and m.id <= src_end_id]
                 else:
                     messages_to_copy = [m for m in all_topic_messages if m.id > effective_start]
+
+                # If 0 new messages in source, skip target topic scan completely and move to next topic immediately!
+                if not messages_to_copy:
+                    print(f"[TopicMirror] ⚡ Fast-Skip '{topic_title}': 0 new messages after #{effective_start}.")
+                    now_skip = time.time()
+                    if current_topic_index == total_topics_count or (now_skip - last_skip_ui_time >= 3.5):
+                        last_skip_ui_time = now_skip
+                        up_to_date_text = (
+                            f"<blockquote><b>⚡ 𝕏𝕥𝕣𝕒𝕔𝕥𝕚𝕟𝕘 𝕋𝕠𝕡𝕚𝕔𝕤...</b></blockquote>\n\n"
+                            f"📁 <b>Topic [{current_topic_index}/{total_topics_count}]:</b> <code>{topic_title}</code>\n"
+                            f"📥 <b>Target:</b> <code>{tgt_title}</code>\n\n"
+                            f"📊 <b>Progress:</b> [▰▰▰▰▰▰▰▰▰▰] 100%\n"
+                            f"🔢 <b>Status:</b> <code>Already up-to-date (0 msgs)</code>\n"
+                            f"🚀 <b>Speed:</b> <code>Fast Sync ⚡</code>\n"
+                            f"⏳ <b>ETA:</b> <code>00:00:00</code>\n\n"
+                            f"✅ Downloaded: {overall_copied} | ⏩ Skipped: {overall_skipped}\n"
+                            f"❌ Failed: {overall_failed}"
+                        )
+                        await _update_status(up_to_date_text, reply_markup=control_kb)
+                    continue
+
+                # Step B: Scan target topic ONLY when there are candidate messages to copy (prevents duplicates)
+                scan_cap = 200 if saved_checkpoint > 0 else 1500
+                synced_caption_ids, synced_signatures, target_content_count = await scan_target_topic_content_ids(app, userbot, tgt_chat_id, tgt_topic_id, max_limit=scan_cap)
 
                 # Filter out messages whose content/signatures are already synced in target topic
                 deduped_messages = []
@@ -6107,9 +6134,16 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                 total_msgs_in_topic = len(messages_to_copy)
 
                 if total_msgs_in_topic == 0:
+                    # Advance checkpoint to max seen message ID so next run uses Instant Fast-Skip (<1ms)!
+                    try:
+                        max_seen_id = max(m.id for m in all_topic_messages if getattr(m, "id", None))
+                        if max_seen_id > saved_checkpoint:
+                            await db.update_mirror_topic_checkpoint(src_chat_id, tgt_chat_id, src_topic_id, max_seen_id)
+                    except Exception:
+                        pass
                     print(f"[TopicMirror] Topic '{topic_title}' already up to date ({already_done_count} msgs). Skipping.")
                     now_skip = time.time()
-                    if current_topic_index == total_topics_count or (now_skip - last_skip_ui_time >= 2.5):
+                    if current_topic_index == total_topics_count or (now_skip - last_skip_ui_time >= 3.5):
                         last_skip_ui_time = now_skip
                         up_to_date_text = (
                             f"<blockquote><b>⚡ 𝕏𝕥𝕣𝕒𝕔𝕥𝕚𝕟𝕘 𝕋𝕠𝕡𝕚𝕔𝕤...</b></blockquote>\n\n"
