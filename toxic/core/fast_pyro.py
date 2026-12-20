@@ -346,6 +346,24 @@ def patch_pyrogram_downloader():
     Session.restart = safe_session_restart
     print("[FastPyro] Patched Pyrogram Session.stop & Session.restart for RuntimeError-free reconnects.")
 
+    orig_handle_updates = getattr(Client, "handle_updates", None)
+    if orig_handle_updates:
+        async def safe_handle_updates(self, *args, **kwargs):
+            try:
+                return await orig_handle_updates(self, *args, **kwargs)
+            except (OSError, TimeoutError, asyncio.TimeoutError, ConnectionError, asyncio.CancelledError) as upd_err:
+                log.debug(f"[FastPyro] Suppressed transient handle_updates error: {type(upd_err).__name__}: {upd_err}")
+                return None
+            except Exception as upd_err:
+                err_s = str(upd_err).lower()
+                if any(k in err_s for k in ("connection lost", "timed out", "timeout", "transport", "not connected")):
+                    log.debug(f"[FastPyro] Suppressed handle_updates network error: {upd_err}")
+                    return None
+                raise
+
+        Client.handle_updates = safe_handle_updates
+        print("[FastPyro] Patched Pyrogram Client.handle_updates to suppress transient OSError/TimeoutError task crashes.")
+
 
 async def download_chunk(client, dc_id, file_id, offset, limit):
     return await client.get_file_chunk(dc_id, file_id, offset, limit)
