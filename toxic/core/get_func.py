@@ -2280,16 +2280,21 @@ def set_user_keep_original_caption(user_id, value: bool):
         print(f"Error setting keep original caption: {e}")
 
 def get_user_branding_tag(user_id):
-    """Get user's selected branding tag from MongoDB."""
+    """Get user's selected custom branding tag from MongoDB (returns '' if none set)."""
     try:
         user_data = collection.find_one({"_id": int(user_id)})
         if not user_data:
             user_data = collection.find_one({"_id": str(user_id)})
         if user_data and "branding_tag" in user_data:
-            return user_data["branding_tag"]
+            tag = (user_data["branding_tag"] or "").strip()
+            # Automatically clear legacy Stolen Happiness / star defaults
+            low = tag.lower()
+            if not tag or "stolen" in low or "sᴛꪮʟᴇɴ" in low or "ʜᴀᴘᴘɪɴᴇss" in low:
+                return ""
+            return tag.replace("⚝", "").strip()
     except Exception as e:
         print(f"Error getting branding tag: {e}")
-    return DEFAULT_BRANDING_TAG
+    return ""
 
 def set_user_branding_tag(user_id, tag):
     """Save user's branding tag to MongoDB."""
@@ -2447,9 +2452,9 @@ async def refresh_telethon_tag_page(event, user_id):
     custom_tags = get_user_custom_tags(user_id)
     tag_buttons = []
     
-    # 1) Stolen Happiness Preset
-    is_sh_selected = (current_tag == "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝")
-    tag_buttons.append([Button.inline(f"🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝ {'✅' if is_sh_selected else ''}", b'tag_stolenhappiness')])
+    # 1) No Branding Tag (Clean Default)
+    is_none_selected = (not current_tag)
+    tag_buttons.append([Button.inline(f"🚫 No Branding Tag (Clean) {'✅' if is_none_selected else ''}", b'tag_none')])
     
     # 2) Custom saved tags (up to 5)
     for i, tag in enumerate(custom_tags):
@@ -2503,9 +2508,9 @@ async def callback_query_handler(event):
     elif data == 'settag':
         await refresh_telethon_tag_page(event, user_id)
 
-    elif data == 'tag_stolenhappiness':
-        set_user_branding_tag(user_id, "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝")
-        await event.answer("Branding tag set to Stolen Happiness Preset")
+    elif data in ('tag_none', 'tag_stolenhappiness'):
+        set_user_branding_tag(user_id, "")
+        await event.answer("Branding tag cleared (Clean Mode)")
         await refresh_telethon_tag_page(event, user_id)
 
     elif data == 'tag_custom':
@@ -2930,7 +2935,7 @@ def strip_unicode_junk(text: str) -> str:
 async def rename_file(file, sender, caption=None):
     delete_words = load_delete_words(sender)
     replacements = load_replacement_words(sender)
-    custom_rename_tag = get_user_rename_preference(sender) or "⚝"
+    custom_rename_tag = (get_user_rename_preference(sender) or "").replace("⚝", "").strip()
 
     # Separate directory and filename
     directory = os.path.dirname(file)
@@ -2993,7 +2998,7 @@ async def rename_file(file, sender, caption=None):
     
     # Ensure filename isn't empty after processing
     if not os.path.splitext(new_filename)[0]:
-        new_filename = f"document_{int(time.time())} ⚝{ext}"
+        new_filename = f"document_{int(time.time())}{ext}"
 
     new_file_path = os.path.join(directory, new_filename)
 
@@ -3053,15 +3058,14 @@ def progress_callback(done, total, user_id):
     # Format the final output as needed
     final = (
         f"╭──────────────────╮\n"
-        f"│     **__🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝ ⚡ Uploader__**       \n"
+        f"│     **__⚡ Uploader__**       \n"
         f"├──────────\n"
         f"│ {progress_bar}\n\n"
         f"│ **__Progress:__** {percent:.2f}%\n"
         f"│ **__Done:__** {done_mb:.2f} MB / {total_mb:.2f} MB\n"
         f"│ **__Speed:__** {speed_mbps:.2f} Mbps\n"
         f"│ **__ETA:__** {remaining_time_min:.2f} min\n"
-        f"╰──────────────────╯\n\n"
-        f"⚝__**"
+        f"╰──────────────────╯"
     )
     
     # Update tracking variables for the user
@@ -3116,15 +3120,14 @@ def dl_progress_callback(done, total, user_id):
     # Format the final output as needed
     final = (
         f"╭──────────────────╮\n"
-        f"│     **__🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝ ⚡ Downloader__**       \n"
+        f"│     **__⚡ Downloader__**       \n"
         f"├──────────\n"
         f"│ {progress_bar}\n\n"
         f"│ **__Progress:__** {percent:.2f}%\n"
         f"│ **__Done:__** {done_mb:.2f} MB / {total_mb:.2f} MB\n"
         f"│ **__Speed:__** {speed_mbps:.2f} Mbps\n"
         f"│ **__ETA:__** {remaining_time_min:.2f} min\n"
-        f"╰──────────────────╯\n\n"
-        f"⚝__**"
+        f"╰──────────────────╯"
     )
     
     # Update tracking variables for the user

@@ -301,14 +301,17 @@ async def clean_and_brand_caption(user_id: int, original_caption: str) -> str:
     if user_data.get("keep_original_caption", False):
         return original_caption or ""
 
-    # Get active branding tag (star ⚝ stripped everywhere)
-    branding_tag = (get_user_branding_tag(user_id) or "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss").replace("⚝", "").strip() or "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss"
+    # Get active custom branding tag (empty if none set — zero default watermark)
+    branding_tag = (get_user_branding_tag(user_id) or "").replace("⚝", "").strip()
+    if any(k in branding_tag.lower() for k in ("stolen", "sᴛꪮʟᴇɴ", "ʜᴀᴘᴘɪɴᴇss")):
+        branding_tag = ""
 
     text = original_caption or ""
     if not text:
         custom_cap = user_data.get("caption")
-        res_empty = custom_cap if custom_cap else f"> **{branding_tag}**"
-        return res_empty.replace("⚝", "").strip()
+        if custom_cap:
+            return custom_cap.replace("⚝", "").strip()
+        return f"> **{branding_tag}**" if branding_tag else ""
 
     # 1. Clean Chaudhary & fancy characters
     text = remove_chaudhary_fancy(text)
@@ -332,8 +335,9 @@ async def clean_and_brand_caption(user_id: int, original_caption: str) -> str:
     ]
     for tag in other_tags:
         text = text.replace(tag, '')
-    text = re.sub(re.escape(branding_tag), '', text, flags=re.IGNORECASE)
     text = re.sub(r'(?i)[*_]*stolen[\s_]*happiness[*_]*', '', text)
+    if branding_tag:
+        text = re.sub(re.escape(branding_tag), '', text, flags=re.IGNORECASE)
 
     # 6. Remove all WhatsApp links, channels, groups & promotional lines
     text = re.sub(r'(?im)^[^\n]*(?:whatsapp|wa\.me)[^\n]*$', '', text)
@@ -348,7 +352,8 @@ async def clean_and_brand_caption(user_id: int, original_caption: str) -> str:
     extraction_pattern = r'(?im)^[^\n]*(?:[eᴇ][x][tᴛ][rʀ][aᴀ][cᴄ][tᴛ][eᴇ][dᴅ]|[dᴅ][oᴏ][wᴡ][nɴ][lʟ][oᴏ][aᴀ][dᴅ][eᴇ][dᴅ]|[uᴜ][pᴘ][lʟ][oᴏ][aᴀ][dᴅ][eᴇ][dᴅ]|Extracted|Downloaded|Download|Uploaded|Upload|Forwarded|Powered|Saved|Managed|Source|Credit|Credits)[\s_]*(?:[bʙ][yʏ]|By)[\s_:➤>–\-]*[^\n]*$'
     text = re.sub(r'(?im)^[ \t\-_—>➤➢•*|~:]*(?:powered\s*by|bot:|via\s*⚝)[^\n]*$', '', text)
     if re.search(extraction_pattern, text):
-        text = re.sub(extraction_pattern, f'> **{branding_tag}**', text)
+        repl_tag = f'> **{branding_tag}**' if branding_tag else ''
+        text = re.sub(extraction_pattern, repl_tag, text)
     else:
         text = re.sub(extraction_pattern, '', text)
 
@@ -386,11 +391,11 @@ async def clean_and_brand_caption(user_id: int, original_caption: str) -> str:
     text = re.sub(r'[ \t]+', ' ', text)
     text = re.sub(r'\n{3,}', '\n\n', text).strip()
 
-    # 13. Apply custom template caption or append clean branding tag (if not already replaced in-place)
+    # 13. Apply custom template caption or append custom branding tag (only if user explicitly set one)
     custom_cap = user_data.get("caption")
     if custom_cap:
         text = f"{custom_cap}\n\n{text}".strip()
-    elif branding_tag not in text:
+    elif branding_tag and branding_tag not in text:
         text = f"{text}\n\n> **{branding_tag}**".strip()
 
     # 14. Clean any stray leading arrows before blockquote markers
@@ -2569,10 +2574,12 @@ async def transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_to
                 except Exception as ren_err:
                     print(f"[TopicMirror] File rename notice: {ren_err}")
 
-            # If no original caption, generate clean blockquote caption with formatted filename & branding
+            # If no original caption, generate clean blockquote caption with formatted filename (& optional custom branding)
             if not orig_cap:
-                branding_tag = (get_user_branding_tag(user_id) or "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss").replace("⚝", "").strip()
-                final_caption = f"> **{clean_formatted_name}**\n\n> **{branding_tag}**"
+                branding_tag = (get_user_branding_tag(user_id) or "").replace("⚝", "").strip()
+                if any(k in branding_tag.lower() for k in ("stolen", "sᴛꪮʟᴇɴ", "ʜᴀᴘᴘɪɴᴇss")):
+                    branding_tag = ""
+                final_caption = f"> **{clean_formatted_name}**\n\n> **{branding_tag}**" if branding_tag else f"> **{clean_formatted_name}**"
                 final_caption = make_caption_bold(final_caption)
                 caption_html = format_caption_to_html(final_caption)
 
@@ -6014,12 +6021,30 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
         start_overall_time = time.time()
         last_skip_ui_time = 0
 
+        # Pre-fetch ALL topic checkpoints in 1 single MongoDB query so already-up-to-date topics skip in <1ms!
+        preloaded_checkpoints = {}
+        try:
+            from toxic.core.mongo.db import mirror_db, _get_chat_id_variants
+            s_vars = _get_chat_id_variants(src_chat_id)
+            t_vars = _get_chat_id_variants(tgt_chat_id)
+            async for doc in mirror_db.find({"src_chat_id": {"$in": s_vars}, "tgt_chat_id": {"$in": t_vars}}):
+                for st_k, st_v in (doc.get("topics") or {}).items():
+                    try:
+                        tid_int = int(st_k)
+                        lid = int(st_v.get("last_msg_id", 0) or 0)
+                        if lid > preloaded_checkpoints.get(tid_int, 0):
+                            preloaded_checkpoints[tid_int] = lid
+                    except Exception:
+                        pass
+        except Exception as ckpt_err:
+            print(f"[TopicMirror] Preload checkpoints notice: {ckpt_err}")
+
         # Quick Pre-scan Status: Audit topics and show exact starting state
         pre_audit_text = (
             f"<blockquote><b>⚡️ 𝗔𝗨𝗗𝗜𝗧𝗜𝗡𝗚 𝗧𝗢𝗣𝗜𝗖 𝗖𝗛𝗘𝗖𝗞𝗣𝗢𝗜𝗡𝗧𝗦...</b></blockquote>\n\n"
             f"📂 <b>Total Mapped Topics:</b> <code>{len(topic_map)}</code>\n"
             f"📥 <b>Target:</b> <code>{tgt_title}</code>\n\n"
-            f"<i>Scanning MongoDB checkpoints across all active bots to resume precisely without repeating content...</i>"
+            f"<i>Scanning checkpoints to fast-skip synced topics and jump straight to pending content...</i>"
         )
         await _update_status(pre_audit_text, reply_markup=control_kb)
 
@@ -6040,20 +6065,7 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
             topic_stats[src_topic_id] = {"copied": 0, "failed": 0, "skipped": 0, "title": topic_title}
 
             try:
-                if src_client == userbot and userbot:
-                    userbot = await ensure_userbot_connected(userbot, user_id)
-
-                # Always fetch FRESH checkpoint from MongoDB per-topic (not stale startup snapshot)
-                fresh_session = await db.get_mirror_session(src_chat_id, tgt_chat_id)
-                fresh_topics_data = fresh_session.get("topics", {})
-                saved_checkpoint = fresh_topics_data.get(str(src_topic_id), {}).get("last_msg_id", 0)
-                highest_ckpt = await get_highest_topic_checkpoint(src_chat_id, src_topic_id, tgt_chat_id, saved_checkpoint)
-                if highest_ckpt > saved_checkpoint:
-                    saved_checkpoint = highest_ckpt
-
-                print(f"[TopicMirror] Topic '{topic_title}' → checkpoint: {saved_checkpoint}, target topic: {tgt_topic_id}, force_sync: {force_sync}")
-
-                # Rapidly fetch messages for this topic with checkpoint cutoff
+                saved_checkpoint = preloaded_checkpoints.get(int(src_topic_id), 0)
                 if force_sync:
                     effective_start = 0
                 elif src_start_id is not None and src_start_id > 0:
@@ -6063,12 +6075,12 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
 
                 # ⚡ INSTANT ZERO-API FAST-SKIP:
                 # If Telegram GetForumTopics top_message <= effective_start, there are 0 new messages!
-                # Skip IMMEDIATELY in <1ms without scanning target or fetching source history!
+                # Skip IMMEDIATELY in <1ms with ZERO DB queries and ZERO Telegram API calls!
                 src_top_msg = topic_top_msgs.get(src_topic_id, 0)
                 if not force_sync and effective_start > 0 and src_top_msg > 0 and src_top_msg <= effective_start:
                     print(f"[TopicMirror] ⚡ Instant Fast-Skip '{topic_title}': top_message #{src_top_msg} <= checkpoint #{effective_start}")
                     now_skip = time.time()
-                    if current_topic_index == total_topics_count or (now_skip - last_skip_ui_time >= 3.5):
+                    if current_topic_index == total_topics_count or (now_skip - last_skip_ui_time >= 4.0):
                         last_skip_ui_time = now_skip
                         up_to_date_text = (
                             f"<blockquote><b>⚡ 𝕏𝕥𝕣𝕒𝕔𝕥𝕚𝕟𝕘 𝕋𝕠𝕡𝕚𝕔𝕤...</b></blockquote>\n\n"
@@ -6083,6 +6095,20 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                         )
                         await _update_status(up_to_date_text, reply_markup=control_kb)
                     continue
+
+                if src_client == userbot and userbot:
+                    userbot = await ensure_userbot_connected(userbot, user_id)
+
+                # Confirm fresh checkpoint only for topics that actually appear to have new messages
+                fresh_session = await db.get_mirror_session(src_chat_id, tgt_chat_id)
+                fresh_topics_data = fresh_session.get("topics", {})
+                fresh_ckpt = fresh_topics_data.get(str(src_topic_id), {}).get("last_msg_id", 0)
+                if fresh_ckpt > saved_checkpoint:
+                    saved_checkpoint = fresh_ckpt
+                    if not force_sync and not (src_start_id is not None and src_start_id > 0):
+                        effective_start = saved_checkpoint
+
+                print(f"[TopicMirror] Topic '{topic_title}' → checkpoint: {saved_checkpoint}, target topic: {tgt_topic_id}, force_sync: {force_sync}")
 
                 # Step A: Fetch ONLY new source messages > effective_start FIRST
                 all_topic_messages = await fetch_all_messages_for_topic(src_client, src_chat_id, src_topic_id, min_msg_id=effective_start, fallback_client=userbot if src_client != userbot else app)

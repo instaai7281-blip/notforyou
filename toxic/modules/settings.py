@@ -156,9 +156,9 @@ def get_tag_keyboard(user_id):
     # 0) Raw Caption Toggle
     buttons.append([InlineKeyboardButton(f"🔗 Raw Caption (No Clean): {'ON ✅' if is_keep_original else 'OFF ❌'}", callback_data="toggle_keep_original")])
     
-    # 1) Stolen Happiness Preset
-    is_sh_selected = (current_tag == "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝")
-    buttons.append([InlineKeyboardButton(f"🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝ {'✅' if is_sh_selected else ''}", callback_data="set_tag_stolenhappiness")])
+    # 1) No Branding Tag (Clean Default)
+    is_none_selected = (not current_tag)
+    buttons.append([InlineKeyboardButton(f"🚫 No Branding Tag (Clean) {'✅' if is_none_selected else ''}", callback_data="set_tag_none")])
     
     # 2) Custom saved tags (up to 5)
     for i, tag in enumerate(custom_tags):
@@ -626,7 +626,7 @@ async def set_upload_method_callback(client, callback_query: CallbackQuery):
 
 # ────── Branding Tag Actions ──────
 
-@app.on_callback_query(filters.regex(r"^(set_tag_stolenhappiness|set_tag_add|set_tag_select_\d+|set_tag_delete_\d+|toggle_keep_original)$"))
+@app.on_callback_query(filters.regex(r"^(set_tag_none|set_tag_stolenhappiness|set_tag_add|set_tag_select_\d+|set_tag_delete_\d+|toggle_keep_original)$"))
 async def tag_actions_callback(client, callback_query: CallbackQuery):
     data = callback_query.data
     user_id = callback_query.from_user.id
@@ -637,9 +637,9 @@ async def tag_actions_callback(client, callback_query: CallbackQuery):
         save_user_data(user_id, "keep_original_caption", new_val)
         await callback_query.answer(f"Raw Caption Mode: {'Enabled' if new_val else 'Disabled'}")
 
-    elif data == "set_tag_stolenhappiness":
-        set_user_branding_tag(user_id, "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝")
-        await callback_query.answer("Branding tag set to Stolen Happiness Preset")
+    elif data in ("set_tag_none", "set_tag_stolenhappiness"):
+        set_user_branding_tag(user_id, "")
+        await callback_query.answer("Branding tag cleared (Clean Mode)")
         
     elif data == "set_tag_add":
         custom_tags = get_user_custom_tags(user_id)
@@ -683,15 +683,16 @@ async def tag_actions_callback(client, callback_query: CallbackQuery):
 
     # Refresh page
     current_tag = get_user_branding_tag(user_id)
+    tag_disp = current_tag if current_tag else "None (Clean Mode)"
+    preview_line = f"> **{current_tag}**\n\n" if current_tag else ""
     preview_text = (
         f"🏷️ **Branding Tag Settings**\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"Current Tag: `{current_tag}`\n\n"
+        f"Current Tag: `{tag_disp}`\n\n"
         f"📝 **How it will look in your captions:**\n"
         f"> 📁 **File:** `movie_title.mp4`\n"
-        f"> ───\n"
-        f"> **{current_tag}**\n\n"
-        f"This branding tag appears in the captions of your files and on PDF document pages. Select a preset or set a custom tag below:"
+        f"{preview_line}"
+        f"Only your selected custom tag appears in captions. Select **No Branding Tag** for 100% clean captions or add your own custom tag below:"
     )
     await edit_settings_view(
         callback_query,
