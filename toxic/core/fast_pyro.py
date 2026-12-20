@@ -337,9 +337,9 @@ def patch_pyrogram_downloader():
                 await safe_session_stop(self)
                 await self.start()
             except (RuntimeError, OSError, asyncio.TimeoutError) as rest_err:
-                log.warning(f"[FastPyro] Session.restart recovered from {type(rest_err).__name__}: {rest_err}. Retrying cleanly...")
+                log.warning(f"[FastPyro] Session.restart recovered from {type(rest_err).__name__}: {rest_err}. Backing off 5s before retry...")
                 await safe_session_stop(self)
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(5.0)
                 await self.start()
 
     Session.stop = safe_session_stop

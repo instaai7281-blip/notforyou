@@ -278,7 +278,7 @@ def format_media_filename(raw_filename: str, media_type: str = "document") -> st
     base_name = re.sub(r'[ \t\-_]+', ' ', base_name).strip()
     base_name = re.sub(r'[\s\.]+$', '', base_name).strip()
     
-    return f"{base_name} ⚝{ext}".strip()
+    return f"{base_name}{ext}".strip()
 
 
 format_document_filename = format_media_filename
@@ -301,13 +301,14 @@ async def clean_and_brand_caption(user_id: int, original_caption: str) -> str:
     if user_data.get("keep_original_caption", False):
         return original_caption or ""
 
-    # Get active branding tag (Default: '🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝')
-    branding_tag = get_user_branding_tag(user_id) or "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝"
+    # Get active branding tag (star ⚝ stripped everywhere)
+    branding_tag = (get_user_branding_tag(user_id) or "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss").replace("⚝", "").strip() or "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss"
 
     text = original_caption or ""
     if not text:
         custom_cap = user_data.get("caption")
-        return custom_cap if custom_cap else f"> **{branding_tag}**"
+        res_empty = custom_cap if custom_cap else f"> **{branding_tag}**"
+        return res_empty.replace("⚝", "").strip()
 
     # 1. Clean Chaudhary & fancy characters
     text = remove_chaudhary_fancy(text)
@@ -319,8 +320,9 @@ async def clean_and_brand_caption(user_id: int, original_caption: str) -> str:
     # 3. Replace document/book emojis with 📙
     text = re.sub(r'[📕📗📘📓📔📒📄📃📁📂📜📑🔴🔺🔹▪️▫️▶️]+', '📙', text)
 
-    # 4. Replace any @mentions (@username, @channel) with ⚝
-    text = re.sub(r'@\w+', '⚝', text)
+    # 4. Remove any @mentions (@username, @channel) and stray star ⚝
+    text = re.sub(r'@\w+', '', text)
+    text = text.replace('⚝', '')
 
     # 5. Remove known other bot tags & promotional signatures
     other_tags = [
@@ -2569,7 +2571,7 @@ async def transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_to
 
             # If no original caption, generate clean blockquote caption with formatted filename & branding
             if not orig_cap:
-                branding_tag = get_user_branding_tag(user_id) or "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss ⚝"
+                branding_tag = (get_user_branding_tag(user_id) or "🖤 Sᴛꪮʟᴇɴ Hᴀᴘᴘɪɴᴇss").replace("⚝", "").strip()
                 final_caption = f"> **{clean_formatted_name}**\n\n> **{branding_tag}**"
                 final_caption = make_caption_bold(final_caption)
                 caption_html = format_caption_to_html(final_caption)
@@ -6453,8 +6455,7 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
             f"• **Total Data:** 💾 `{humanbytes(overall_transferred_bytes)}`\n"
             f"• **Total Time:** ⏱️ `{total_time_taken}`\n\n"
             f"📂 **Per-Topic Breakdown:**\n"
-            f"{breakdown_text}\n\n"
-            f"⚝__**"
+            f"{breakdown_text}"
         )
 
         final_kb = InlineKeyboardMarkup([

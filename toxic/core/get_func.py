@@ -186,9 +186,9 @@ def clean_text_advanced(text, user_tag, delete_words=None, replacements=None):
 
 
 def clean_filename(text, user_tag=""):
-    """Clean filename: removes all @usernames, promo tags, stylizes brackets to 〘〙, and ensures ⚝ before extension."""
+    """Clean filename: removes all @usernames, promo tags, star ⚝, and stylizes brackets to 〘〙."""
     if not text:
-        return "file ⚝"
+        return "file"
     
     # Strip surrogates & Chaudhary fancy text first
     text = clean_surrogates(str(text))
@@ -238,9 +238,9 @@ def clean_filename(text, user_tag=""):
     base_name = re.sub(r'[\s\.]+$', '', base_name).strip()
     
     if ext:
-        return f"{base_name} ⚝{ext}".strip()
+        return f"{base_name}{ext}".strip()
     else:
-        return f"{base_name} ⚝".strip()
+        return f"{base_name}".strip()
 
 
 def strip_links_except_youtube(text: str) -> str:

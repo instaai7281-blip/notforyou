@@ -65,7 +65,7 @@ async def get_or_create_userbot(user_id: int, session_string: Optional[str] = No
                         pass
                     return existing
                 else:
-                    await asyncio.wait_for(existing.start(), timeout=12.0)
+                    await asyncio.wait_for(existing.start(), timeout=25.0)
                     try:
                         from toxic.modules.view_once import attach_view_once_to_client
                         attach_view_once_to_client(existing, user_id)
@@ -78,11 +78,12 @@ async def get_or_create_userbot(user_id: int, session_string: Optional[str] = No
                 await handle_burned_session(user_id, bot_name)
                 return None
             except Exception as re_err:
-                logger.warning(f"[UserbotManager] Reconnecting cached client for {user_id} failed: {re_err}. Rebuilding...")
+                logger.warning(f"[UserbotManager] Reconnecting cached client for {user_id} failed: {str(re_err) or type(re_err).__name__}. Rebuilding...")
                 try:
                     await existing.stop()
                 except Exception:
                     pass
+                await asyncio.sleep(2.0)
 
         # 2. Retrieve session string if not provided (per-bot partition strictly prioritized)
         is_dedicated_bot_session = False
@@ -147,7 +148,7 @@ async def get_or_create_userbot(user_id: int, session_string: Optional[str] = No
                     max_concurrent_transmissions=6,
                     sleep_threshold=180
                 )
-                await asyncio.wait_for(ub.start(), timeout=15.0)
+                await asyncio.wait_for(ub.start(), timeout=25.0)
 
                 _active_userbots[user_id] = ub
                 if not try_no_updates:
@@ -183,7 +184,7 @@ async def get_or_create_userbot(user_id: int, session_string: Optional[str] = No
                 return None
             except Exception as e:
                 last_err = e
-                logger.error(f"[UserbotManager] ❌ Failed to start unified client for {user_id} on @{bot_name}: {e}")
+                logger.error(f"[UserbotManager] ❌ Failed to start unified client for {user_id} on @{bot_name}: {str(e) or type(e).__name__}")
                 return None
 
         return None
