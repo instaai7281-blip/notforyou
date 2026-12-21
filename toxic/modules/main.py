@@ -38,8 +38,25 @@ async def generate_random_name(length=8):
 
 users_loop = {}
 batch_active_loops = {}
+batch_active_tasks = {}
 interval_set = {}
 batch_mode = {}
+
+def stop_user_active_batch(user_id: int) -> bool:
+    """Immediately stops a user's active batch loop and cancels its running asyncio.Task."""
+    stopped = False
+    if user_id in users_loop and users_loop[user_id]:
+        users_loop[user_id] = False
+        stopped = True
+    if user_id in batch_active_loops:
+        if batch_active_loops[user_id]:
+            stopped = True
+        batch_active_loops[user_id] = False
+    t = batch_active_tasks.get(user_id)
+    if t and isinstance(t, asyncio.Task) and not t.done() and t is not asyncio.current_task():
+        t.cancel()
+        stopped = True
+    return stopped
 
 async def process_and_upload_link(userbot, user_id, msg_id, link, retry_count, message):
     try:
@@ -467,6 +484,7 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
         pass
 
     batch_active_loops[user_id] = True
+    batch_active_tasks[user_id] = asyncio.current_task()
     import toxic
     from toxic.core.mongo.db import save_bot_last_task, update_bot_last_task_progress, clear_bot_last_task
     bot_key = str(getattr(toxic, "BOT_ID", None) or "default")
@@ -483,16 +501,24 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
     success_count = 0
     fail_count = 0
     skipped_count = 0
+    last_processed_i = cs
     start_time_batch = time.time()
     last_ui_update = 0
 
     try:
-        # Guarantee userbot initialization for user
-        userbot = await initialize_userbot(user_id)
+        # Initialize userbot with strict 12s timeout so public batches never freeze at 0.0%
+        _first_link = f"{base_url}/{cs}" if not is_tg_openmessage else f"{base_url}&message_id={cs}"
+        _is_private_batch = any(x in _first_link for x in ['t.me/b/', 't.me/c/', 'tg://openmessage', 'telegram.me/c/', 'telegram.dog/c/'])
+        try:
+            userbot = await asyncio.wait_for(initialize_userbot(user_id), timeout=12.0)
+        except Exception as ub_init_err:
+            print(f"[Batch] Userbot init notice (private={_is_private_batch}): {ub_init_err}")
+            userbot = None
         
         for i in range(cs, cs + cl):
             if user_id not in batch_active_loops or not batch_active_loops[user_id]:
                 break
+            last_processed_i = i
             
             if is_tg_openmessage:
                 url = f"{base_url}&message_id={i}"
@@ -500,11 +526,14 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
                 url = f"{base_url}/{i}"
             link = url
             
-            # Check link type and guarantee userbot connectivity
+            # Check link type and guarantee userbot connectivity (only block if private link!)
             is_special = any(x in link for x in ['t.me/b/', 't.me/c/', 'tg://openmessage', 'telegram.me/c/', 'telegram.dog/c/'])
-            if not userbot or not getattr(userbot, "is_connected", False):
-                userbot = await initialize_userbot(user_id)
-                if not userbot and is_special:
+            if is_special and (not userbot or not getattr(userbot, "is_connected", False)):
+                try:
+                    userbot = await asyncio.wait_for(initialize_userbot(user_id), timeout=12.0)
+                except Exception:
+                    userbot = None
+                if not userbot:
                     fail_count += 1
                     continue
             
@@ -617,7 +646,7 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
             reply_markup=InlineKeyboardMarkup([[join_button]])
         )
         await app.send_message(user_id, f"🎉 Batch process {final_status.lower()}! ✨\nExtracted: {success_count} | Skipped: {skipped_count} | Failed: {fail_count}")
-        if final_status == "completed" and freecheck == 1:
+        if final_status.lower() == "completed" and freecheck == 1:
             upgrade_msg = (
                 "⚡ **𝖴𝗉𝗀𝗋𝖺𝖽𝖾 𝗍𝗈 𝖯𝖱𝖮!** ⚡\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -636,7 +665,7 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
             )
             await app.send_message(user_id, upgrade_msg, reply_markup=buttons)
         
-        if final_status == "completed":
+        if final_status.lower() == "completed":
             target_chat_id = get_target_chat_id(user_id)
             user_data = await db.get_data(user_id) or {}
             boss_enabled = user_data.get("boss_alert", True)
@@ -656,12 +685,37 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
                     print(f"Failed to send complete message to target chat: {e}")
 
     except asyncio.CancelledError:
-        was_interrupted = True
-        raise
+        # If batch_active_loops[user_id] is False, user manually cancelled -> stop cleanly & update card immediately!
+        if not batch_active_loops.get(user_id, False):
+            was_interrupted = False
+            now_c = time.time()
+            done_c = success_count + fail_count + skipped_count
+            t_str = str(timedelta(seconds=int(now_c - start_time_batch)))
+            try:
+                await pin_msg.unpin()
+            except Exception:
+                pass
+            try:
+                await pin_msg.edit_text(
+                    f"🛑 **𝖡𝖠𝖳𝖢𝖧 𝖲𝖳𝖮𝖯𝖯𝖤𝖣!** 🛑\n"
+                    f"━━━━━━━━━━━━━━━\n"
+                    f"⏹️ **Stopped At ID:** `{last_processed_i}`\n"
+                    f"✨ **Extracted:** `{success_count}`\n"
+                    f"⏩ **Skipped:** `{skipped_count}`  •  ❌ **Failed:** `{fail_count}`\n"
+                    f"⏱️ **Time:** `{t_str}`\n"
+                    f"💾 *Progress saved — use /batch to resume from here anytime.*",
+                    reply_markup=InlineKeyboardMarkup([[join_button]])
+                )
+            except Exception:
+                pass
+        else:
+            was_interrupted = True
+            raise
     except Exception as e:
         await app.send_message(user_id, f"Critical Error: {e}")
     finally:
         batch_active_loops.pop(user_id, None)
+        batch_active_tasks.pop(user_id, None)
         if not locals().get("was_interrupted", False):
             try:
                 await clear_bot_last_task(bot_key, user_id, "completed" if locals().get("final_status") == "Completed" else "stopped")
@@ -712,14 +766,14 @@ async def stop_batch_callback(_, query):
     if query.from_user.id != user_id:
         return await query.answer("This is not your process!", show_alert=True)
     
-    if user_id in batch_active_loops:
-        batch_active_loops[user_id] = False
-        await query.answer("🛑 Batch stopping immediately...", show_alert=True)
+    if user_id in batch_active_loops or user_id in batch_active_tasks:
+        stop_user_active_batch(user_id)
+        await query.answer("🛑 Batch stopped instantly!", show_alert=True)
         try:
             await query.message.edit_text(
-                "🛑 **Stopping Batch Process...**\n"
+                "🛑 **Batch Stopped Instantly!**\n"
                 "━━━━━━━━━━━━━━━\n"
-                "⏳ Finishing current item & saving resume checkpoint...",
+                "💾 Checkpoint safely saved up to last completed item.",
                 reply_markup=None
             )
         except Exception:
@@ -731,11 +785,8 @@ async def stop_batch_callback(_, query):
 async def stop_batch_command(_, message):
     user_id = message.from_user.id if message.from_user else message.chat.id
     
-    # 1. Stop ONLY this user's active batch processes (Zero interference with other users)
-    if user_id in users_loop:
-        users_loop[user_id] = False
-    if user_id in batch_active_loops:
-        batch_active_loops[user_id] = False
+    # 1. Stop ONLY this user's active batch processes IMMEDIATELY (cancels running task too!)
+    stop_user_active_batch(user_id)
 
     # 2. Stop ONLY this user's topic mirror and extraction tasks
     stopped_mirrors = 0

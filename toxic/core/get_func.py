@@ -1562,7 +1562,7 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
         # Try with app FIRST so file_id belongs to the bot (instant zero-download copy!)
         msg = None
         try:
-            msg = await app.get_messages(chat_id, message_id)
+            msg = await asyncio.wait_for(app.get_messages(chat_id, message_id), timeout=20.0)
         except Exception:
             msg = None
 
@@ -1657,7 +1657,7 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
             else:
                 resolved_chat_id = chat_id
 
-            msg = await fallback_ub.get_messages(resolved_chat_id, message_id)
+            msg = await asyncio.wait_for(fallback_ub.get_messages(resolved_chat_id, message_id), timeout=20.0)
             if not msg or msg.empty or msg.service:
                 return "skipped"
 
@@ -1683,7 +1683,7 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
                 cleaned_text = clean_text_message(msg.text.markdown if hasattr(msg.text, 'markdown') else str(msg.text), sender)
                 if not cleaned_text.strip():
                     branding_tag = get_user_branding_tag(sender)
-                    cleaned_text = f"> **{branding_tag}**"
+                    cleaned_text = f"> **{branding_tag}**" if branding_tag else (msg.text.markdown if hasattr(msg.text, 'markdown') else str(msg.text))
                 await app.send_message(target_chat_id, cleaned_text, reply_to_message_id=topic_id)
                 return True
 
@@ -1691,7 +1691,8 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
             filename = await get_media_filename(msg)
             final_caption = format_caption(msg.caption.markdown if msg.caption else "", sender, custom_caption, filename=filename)
             
-            force_extraction = thumbnail(sender) or get_user_rename_preference(sender) != '⚝'
+            _rename_pref2 = (get_user_rename_preference(sender) or "").replace("⚝", "").strip()
+            force_extraction = bool(thumbnail(sender) or _rename_pref2)
             if not getattr(msg, "has_protected_content", False) and not force_extraction:
                 caption_html = format_caption_to_html(final_caption) if final_caption else None
                 # 1. Try direct userbot copy_message to target_chat_id (0.1s, 0 download)

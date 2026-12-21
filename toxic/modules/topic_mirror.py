@@ -2161,108 +2161,80 @@ async def transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_to
         except Exception:
             pass  # Fallback to download & upload via app
 
-    # ─────────────────────────────────────────────────────────────
-    # 2.5 FAST PATH: Server-Side Copy or Direct Forward for Public Channels
-    # If the channel is public, copies or forwards server-side in 50ms without downloading!
-    # ─────────────────────────────────────────────────────────────
-    # 2.5 FAST PATH: Server-Side Copy or Direct Forward
-    # Attempts ultra-fast 50ms server-side transfer directly into target topic thread
-    try:
-        orig_cap = msg.caption.markdown if hasattr(msg.caption, 'markdown') and msg.caption.markdown else (msg.caption or "")
-        final_caption = await clean_and_brand_caption(user_id, orig_cap)
-        caption_html = format_caption_to_html(final_caption) if final_caption else None
-
-        copied_msg = await app.copy_message(
-            chat_id=tgt_chat_id,
-            from_chat_id=src_chat_id,
-            message_id=msg.id,
-            caption=caption_html or final_caption,
-            parse_mode=ParseMode.HTML if caption_html else None,
-            message_thread_id=effective_tgt_topic_id,
-            reply_to_message_id=effective_tgt_topic_id
-        )
-        if copied_msg:
-            sent_id = getattr(copied_msg, 'id', None)
-            await _log_msg(copied_msg)
-            return True, "fast_copy", sent_id
-    except FloodWait as fw:
-        await asyncio.sleep(fw.value + 1)
-        return await transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_topic_id, msg, user_id, is_general_topic=is_general_topic, src_client=src_client, is_public=is_public)
-    except Exception as cp_err:
-        # 2.6 FAST PATH: Userbot direct server-side copy
-        if userbot:
-            try:
-                ub_copied = await userbot.copy_message(
-                    chat_id=tgt_chat_id,
-                    from_chat_id=src_chat_id,
-                    message_id=msg.id,
-                    caption=caption_html or final_caption,
-                    parse_mode=ParseMode.HTML if caption_html else None,
-                    message_thread_id=effective_tgt_topic_id,
-                    reply_to_message_id=effective_tgt_topic_id
-                )
-                if ub_copied:
-                    sent_id = getattr(ub_copied, 'id', None)
-                    await _log_msg(ub_copied)
-                    return True, 'ub_fast_copy', sent_id
-            except Exception:
-                pass
-
-        # Fallback to direct forward ONLY via Bot (app) if copy_message is restricted
+    # 2.5 FAST PATH: Server-Side Copy or Direct Forward (skip immediately if source is protected!)
+    is_protected_src = bool(getattr(msg, "has_protected_content", False) or getattr(getattr(msg, "chat", None), "has_protected_content", False))
+    if not is_protected_src:
         try:
-            fwd_res = await app.forward_messages(
+            orig_cap = msg.caption.markdown if hasattr(msg.caption, 'markdown') and msg.caption.markdown else (msg.caption or "")
+            final_caption = await clean_and_brand_caption(user_id, orig_cap)
+            caption_html = format_caption_to_html(final_caption) if final_caption else None
+
+            copied_msg = await app.copy_message(
                 chat_id=tgt_chat_id,
                 from_chat_id=src_chat_id,
-                message_ids=msg.id,
-                message_thread_id=effective_tgt_topic_id
+                message_id=msg.id,
+                caption=caption_html or final_caption,
+                parse_mode=ParseMode.HTML if caption_html else None,
+                message_thread_id=effective_tgt_topic_id,
+                reply_to_message_id=effective_tgt_topic_id
             )
-            if fwd_res:
-                sent_id = fwd_res[0].id if isinstance(fwd_res, list) else getattr(fwd_res, 'id', None)
-                await _log_msg(fwd_res)
-                return True, "fast_forward", sent_id
-        except Exception:
-            pass
+            if copied_msg:
+                sent_id = getattr(copied_msg, 'id', None)
+                await _log_msg(copied_msg)
+                return True, "fast_copy", sent_id
+        except FloodWait as fw:
+            await asyncio.sleep(fw.value + 1)
+            return await transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_topic_id, msg, user_id, is_general_topic=is_general_topic, src_client=src_client, is_public=is_public)
+        except Exception as cp_err:
+            # 2.6 FAST PATH: Userbot direct server-side copy
+            if userbot:
+                try:
+                    ub_copied = await userbot.copy_message(
+                        chat_id=tgt_chat_id,
+                        from_chat_id=src_chat_id,
+                        message_id=msg.id,
+                        caption=caption_html or final_caption,
+                        parse_mode=ParseMode.HTML if caption_html else None,
+                        message_thread_id=effective_tgt_topic_id,
+                        reply_to_message_id=effective_tgt_topic_id
+                    )
+                    if ub_copied:
+                        sent_id = getattr(ub_copied, 'id', None)
+                        await _log_msg(ub_copied)
+                        return True, 'ub_fast_copy', sent_id
+                except Exception:
+                    pass
 
-        # ─────────────────────────────────────────────────────────────
-        # 2.8 FAST PM RELAY: Userbot forwards to Bot PM → Bot server-side copies to Topic
-        # Completely bypasses 700MB downloading & upload.GetFile FloodWait!
-        # Works for private channels that userbot has access to, unless strictly protected.
-        # ─────────────────────────────────────────────────────────────
-        if userbot and not getattr(msg.chat, "has_protected_content", False):
-            try:
-                bot_user = await app.get_me()
-                relayed = await userbot.forward_messages(
-                    chat_id=bot_user.id,
-                    from_chat_id=src_chat_id,
-                    message_ids=msg.id
-                )
-                relay_msg = relayed[0] if isinstance(relayed, list) else relayed
-                if relay_msg and getattr(relay_msg, "id", None):
-                    try:
-                        copied_msg = await app.copy_message(
-                            chat_id=tgt_chat_id,
-                            from_chat_id=bot_user.id,
-                            message_id=relay_msg.id,
-                            caption=caption_html or final_caption,
-                            parse_mode=ParseMode.HTML if caption_html else None,
-                            message_thread_id=effective_tgt_topic_id,
-                            reply_to_message_id=effective_tgt_topic_id
-                        )
-                        if copied_msg:
-                            sent_id = getattr(copied_msg, "id", None)
-                            try:
-                                await app.delete_messages(bot_user.id, relay_msg.id)
-                            except Exception:
-                                pass
-                            await _log_msg(copied_msg)
-                            return True, "fast_relay_copy", sent_id
-                    except Exception:
+            # 2.8 FAST PM RELAY: Userbot forwards to Bot PM → Bot server-side copies to Topic
+            if userbot:
+                try:
+                    bot_user = getattr(app, "me", None) or await app.get_me()
+                    relayed = await userbot.forward_messages(
+                        chat_id=bot_user.id,
+                        from_chat_id=src_chat_id,
+                        message_ids=msg.id
+                    )
+                    relay_msg = relayed[0] if isinstance(relayed, list) else relayed
+                    if relay_msg and getattr(relay_msg, "id", None):
                         try:
-                            await app.delete_messages(bot_user.id, relay_msg.id)
+                            copied_msg = await app.copy_message(
+                                chat_id=tgt_chat_id,
+                                from_chat_id=bot_user.id,
+                                message_id=relay_msg.id,
+                                caption=caption_html or final_caption,
+                                parse_mode=ParseMode.HTML if caption_html else None,
+                                message_thread_id=effective_tgt_topic_id,
+                                reply_to_message_id=effective_tgt_topic_id
+                            )
+                            if copied_msg:
+                                sent_id = getattr(copied_msg, "id", None)
+                                asyncio.create_task(app.delete_messages(bot_user.id, relay_msg.id))
+                                await _log_msg(copied_msg)
+                                return True, "fast_relay_copy", sent_id
                         except Exception:
-                            pass
-            except Exception:
-                pass
+                            asyncio.create_task(app.delete_messages(bot_user.id, relay_msg.id))
+                except Exception:
+                    pass
 
     # ─────────────────────────────────────────────────────────────
     # 3. FULL PIPELINE: Download via userbot → Sanitize & Brand → Upload via `app`
@@ -6330,7 +6302,7 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                                 method = "cancelled"
                                 break
                             if attempt < 5:
-                                await asyncio.sleep(2)
+                                await asyncio.sleep(0.5 if attempt == 1 else 1.5)
                             else:
                                 success, method, sent_msg_id = False, str(transfer_err), None
 
@@ -6385,9 +6357,12 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                             overall_failed += 1
                             topic_stats[src_topic_id]["failed"] += 1
 
-                    # Update checkpoint in MongoDB only on success or intended filter skip (never advance on failure)
+                    # Update checkpoint in background so next message starts immediately (await on final msg of topic)
                     if success or method in ("service_skipped", "skipped_filter"):
-                        await db.update_mirror_topic_checkpoint(src_chat_id, tgt_chat_id, src_topic_id, msg.id)
+                        if idx == total_msgs_in_topic or (idx % 5 == 0):
+                            await db.update_mirror_topic_checkpoint(src_chat_id, tgt_chat_id, src_topic_id, msg.id)
+                        else:
+                            asyncio.create_task(db.update_mirror_topic_checkpoint(src_chat_id, tgt_chat_id, src_topic_id, msg.id))
 
                     # Update live high-speed status UI every 3.5 seconds
                     now = time.time()
