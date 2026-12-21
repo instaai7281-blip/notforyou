@@ -1623,7 +1623,28 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
                 final_caption = f"> **{formatted_filename}**\n\n> **{tag}**" if tag else f"> **{formatted_filename}**"
 
             if msg.media:
-                result = await send_media_message(app, target_chat_id, msg, final_caption, topic_id, sender)
+                try:
+                    result = await send_media_message(app, target_chat_id, msg, final_caption, topic_id, sender)
+                except Exception:
+                    result = None
+                if not result:
+                    try:
+                        c_kwargs = {}
+                        if topic_id:
+                            c_kwargs["reply_to_message_id"] = topic_id
+                        if final_caption:
+                            c_html = format_caption_to_html(final_caption)
+                            c_kwargs["caption"] = c_html or final_caption
+                            if c_html:
+                                c_kwargs["parse_mode"] = ParseMode.HTML
+                        result = await app.copy_message(
+                            chat_id=target_chat_id,
+                            from_chat_id=chat_id,
+                            message_id=message_id,
+                            **c_kwargs
+                        )
+                    except Exception:
+                        pass
             elif msg.text:
                 cleaned_text = clean_text_message(msg.text.markdown if hasattr(msg.text, 'markdown') else str(msg.text), sender)
                 if not cleaned_text.strip():
@@ -1693,7 +1714,8 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
             
             _rename_pref2 = (get_user_rename_preference(sender) or "").replace("⚝", "").strip()
             force_extraction = bool(thumbnail(sender) or _rename_pref2)
-            if not getattr(msg, "has_protected_content", False) and not force_extraction:
+            _is_prot_chat = bool(getattr(msg, "has_protected_content", False) or getattr(getattr(msg, "chat", None), "has_protected_content", False))
+            if not _is_prot_chat and not force_extraction:
                 caption_html = format_caption_to_html(final_caption) if final_caption else None
                 # 1. Try direct userbot copy_message to target_chat_id (0.1s, 0 download)
                 try:

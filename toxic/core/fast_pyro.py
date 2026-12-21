@@ -122,7 +122,18 @@ def patch_pyrogram_downloader():
                 self._cached_media_sessions = {}
 
             session = self._cached_media_sessions.get(dc_id)
-            if not session or not getattr(session, "is_connected", False):
+            _sess_alive = bool(
+                session and (
+                    getattr(session, "is_connected", False)
+                    or (hasattr(session, "is_started") and session.is_started.is_set())
+                )
+            )
+            if not _sess_alive:
+                if session:
+                    try:
+                        await session.stop()
+                    except Exception:
+                        pass
                 session = Session(
                     self, dc_id,
                     await Auth(self, dc_id, await self.storage.test_mode()).create()
