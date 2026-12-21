@@ -6842,12 +6842,13 @@ def extract_topic_from_caption(text: str):
         l_str = line.strip()
         if not l_str:
             continue
-        # Strip blockquote, tree branches, markdown stars, bullets
+        # Strip blockquote, tree branches, markdown formatting, bullets BEFORE regex matching
         l_str = re.sub(r'^[>\-\*\•\│\├\└\─\s]+', '', l_str).strip()
+        l_str = re.sub(r'[\*_`~]+', '', l_str).strip()
 
         # Match Topic / Folder / Category / Subject / Sub Topic / Chapter preceded by emojis or start of line
         m = re.search(
-            r'(?:^|[^\w])(?:Topic(?:\s*Name)?|Sub\s*Topic|Folder|Category|Subject|Chapter)\s*[:\->—\u27a4\u2022]\s*(.+)$',
+            r'(?:^|[^\w])(?:Topic(?:\s*Name)?|Sub\s*Topic|Folder|Category|Subject|Chapter)\s*[:\->—\u27a4\u2022]+\s*(.+)$',
             l_str,
             re.IGNORECASE
         )
@@ -6863,8 +6864,9 @@ def extract_topic_from_caption(text: str):
                 return val.strip()
 
     # Priority 2: Multi-line block matching (if topic wrapped onto next line)
-    block_pattern = r'(?:^|[^\w])(?:Topic(?:\s*Name)?|Sub\s*Topic|Folder|Category|Subject|Chapter)\s*[:\->—\u27a4\u2022]\s*(.+?)(?=\n\s*(?:[A-Za-z0-9_\u0a80-\u0aff\(\)]+\s*[:\->—\u27a4\u2022]|\n\n|\Z))'
-    m_block = re.search(block_pattern, clean_text, re.IGNORECASE | re.DOTALL)
+    clean_no_md = re.sub(r'[\*_`~]+', '', clean_text)
+    block_pattern = r'(?:^|[^\w])(?:Topic(?:\s*Name)?|Sub\s*Topic|Folder|Category|Subject|Chapter)\s*[:\->—\u27a4\u2022]+\s*(.+?)(?=\n\s*(?:[A-Za-z0-9_\u0a80-\u0aff\(\)]+\s*[:\->—\u27a4\u2022]|\n\n|\Z))'
+    m_block = re.search(block_pattern, clean_no_md, re.IGNORECASE | re.DOTALL)
     if m_block:
         raw_val = m_block.group(1).strip()
         val = re.sub(r'\s+', ' ', raw_val).strip()
@@ -7258,7 +7260,29 @@ async def run_channel_to_topics_mirror(
                     print(f"[C2T] Notice saving topic to MongoDB: {save_err}")
                 print(f"[C2T] ✅ Auto-created topic '{styled_title}' (ID: {tgt_topic_id}) and saved to MongoDB")
             else:
-                tgt_topic_id = 1
+                # Retry plain topic creation without custom icon/color before falling back to General
+                plain_retry_id = None
+                for cl_try in [app, userbot]:
+                    if not cl_try:
+                        continue
+                    try:
+                        created = await cl_try.create_forum_topic(chat_id=tgt_chat_id, title=styled_title[:128])
+                        plain_retry_id = extract_topic_id_from_result(created)
+                        if plain_retry_id:
+                            break
+                    except Exception:
+                        pass
+                if plain_retry_id:
+                    tgt_topic_id = plain_retry_id
+                    created_topics_count += 1
+                    topic_cache[norm_name] = tgt_topic_id
+                    topic_cache[norm_styled] = tgt_topic_id
+                    topic_cache[alnum_name] = tgt_topic_id
+                    topic_cache[detected_topic_name.strip().lower()] = tgt_topic_id
+                    _register_topic(topic_cache, target_topics_by_id, styled_title, tgt_topic_id)
+                else:
+                    print(f"[C2T] ⚠️ Could not create topic '{styled_title}' in {tgt_chat_id} — falling back to General.")
+                    tgt_topic_id = 1
 
         active_mirrors[user_id]["current_topic"] = styled_title
 

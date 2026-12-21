@@ -985,7 +985,7 @@ async def get_msg(userbot: TelegramClient, sender: int, edit_id: int, msg_link: 
         if not is_private and is_direct_forward_enabled:
             if not is_batch:
                 edit = await _safe_edit_or_send(app, sender, edit_id, "⚡ **Fast-forwarding via Bot with your settings...**")
-            copy_ok = await copy_message_with_chat_id(app, userbot, sender, chat, msg_id, edit)
+            copy_ok = await copy_message_with_chat_id(app, userbot, sender, chat, msg_id, edit, is_batch=is_batch)
             if copy_ok == "skipped":
                 if edit and not is_batch:
                     try:
@@ -1000,7 +1000,8 @@ async def get_msg(userbot: TelegramClient, sender: int, edit_id: int, msg_link: 
 
         # Determine if we should try a fast copy or force download
         is_private = 't.me/c/' in msg_link or 't.me/b/' in msg_link or 'tg://openmessage' in msg_link
-        force_extraction = thumbnail(sender) or get_user_rename_preference(sender) != '⚝'
+        _rename_pref = (get_user_rename_preference(sender) or "").replace("⚝", "").strip()
+        force_extraction = bool(thumbnail(sender) or _rename_pref)
 
         # Set initial status message if not already set (e.g. by story/private link logic above)
         if not edit and not is_batch:
@@ -1011,9 +1012,9 @@ async def get_msg(userbot: TelegramClient, sender: int, edit_id: int, msg_link: 
                 status_text = "Custom settings detected, extracting... ⚡"
             edit = await _safe_edit_or_send(app, sender, edit_id, status_text)
 
-        # Fast copy path without custom settings
+        # Fast copy path without custom settings (or any public channel without custom thumb/rename)
         if not force_extraction:
-            copy_success = await copy_message_with_chat_id(app, userbot, sender, chat, msg_id, edit)
+            copy_success = await copy_message_with_chat_id(app, userbot, sender, chat, msg_id, edit, is_batch=is_batch)
             if copy_success == "skipped":
                 if edit and not is_batch:
                     try:
@@ -1271,7 +1272,7 @@ async def get_msg(userbot: TelegramClient, sender: int, edit_id: int, msg_link: 
         if file and str(file).lower().endswith('.pdf') and not caption:
             filename = os.path.basename(file)
             tag = get_user_branding_tag(sender)
-            caption = f"> **{filename}**\n\n> **{tag}**"
+            caption = f"> **{filename}**\n\n> **{tag}**" if tag else f"> **{filename}**"
 
         # Apply PDF Watermark if applicable
         if file and str(file).lower().endswith('.pdf'):
@@ -1310,10 +1311,10 @@ async def get_msg(userbot: TelegramClient, sender: int, edit_id: int, msg_link: 
             is_lecture = any(kw in title_lower for kw in ['lecture', 'class', 'chapter', 'batch', 'session', 'ep', 'part', 'lec', 'course'])
             performer = "💗....⚝ 𓇢𓆸" if not is_lecture else msg.audio.performer
 
-            # 3. Caption logic: Song Name + Brand Tag
+            # 3. Caption logic: Song Name + optional custom Brand Tag
             tag = get_user_branding_tag(sender)
             filename_clean = clean_surrogates(title)
-            song_caption = f"> **{filename_clean}**\n\n> **{tag}**"
+            song_caption = f"> **{filename_clean}**\n\n> **{tag}**" if tag else f"> **{filename_clean}**"
             caption_html = format_caption_to_html(song_caption)
 
             result = await app.send_audio(
@@ -1548,7 +1549,7 @@ async def download_user_stories(userbot, chat_id, msg_id, edit, sender):
         print(f"Failed to fetch story: {e}")
         await edit.edit(f"Error: {e}")
         
-async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, edit):
+async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, edit, is_batch=False):
     target_chat_id = get_target_chat_id(sender)
     topic_id = None
     if '/' in str(target_chat_id):
@@ -1618,8 +1619,8 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
                 if not base_name.startswith('📙'):
                     base_name = f"📙 {base_name}".strip()
                 tag = get_user_branding_tag(sender)
-                formatted_filename = f"{base_name.strip()} ⚝{ext}".strip()
-                final_caption = f"> **{formatted_filename}**\n\n> **{tag}**"
+                formatted_filename = f"{base_name.strip()}{ext}".strip()
+                final_caption = f"> **{formatted_filename}**\n\n> **{tag}**" if tag else f"> **{formatted_filename}**"
 
             if msg.media:
                 result = await send_media_message(app, target_chat_id, msg, final_caption, topic_id, sender)
@@ -1627,7 +1628,7 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
                 cleaned_text = clean_text_message(msg.text.markdown if hasattr(msg.text, 'markdown') else str(msg.text), sender)
                 if not cleaned_text.strip():
                     branding_tag = get_user_branding_tag(sender)
-                    cleaned_text = f"> **{branding_tag}**"
+                    cleaned_text = f"> **{branding_tag}**" if branding_tag else (msg.text.markdown if hasattr(msg.text, 'markdown') else str(msg.text))
                 result = await app.send_message(target_chat_id, cleaned_text, reply_to_message_id=topic_id)
             
             if result:
@@ -1640,7 +1641,11 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
     fallback_ub = userbot if (userbot and getattr(userbot, "is_connected", False)) else get_client()
     if fallback_ub and getattr(fallback_ub, "is_connected", False):
         try:
-            await edit.edit("⚡ **Fast-extracting via userbot...**")
+            if edit and not is_batch:
+                try:
+                    await edit.edit("⚡ **Fast-extracting via userbot...**")
+                except Exception:
+                    pass
             
             # Resolve chat_id if it's a username string
             if isinstance(chat_id, str) and not chat_id.startswith("-") and not chat_id.isdigit():
