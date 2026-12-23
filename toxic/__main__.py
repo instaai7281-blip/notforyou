@@ -547,30 +547,40 @@ async def smart_disk_cleaner_loop():
 
 
 async def smart_content_detector_loop():
-    """Smart Content Detector: watches live-enabled source groups/channels and auto-extracts new posts into Target Topics."""
+    """Smart Content Detector: watches live-enabled source groups/channels (per-topic + channel) and auto-extracts new posts into Target Topics."""
     import toxic
-    from toxic import app
+    from config import OWNER_ID
+    from pyrogram import raw
+    from toxic import app, pro_clients
     from toxic.core.mongo.db import get_all_live_detect_sessions
     from toxic.core.get_func import get_client
     from toxic.core.userbot_manager import get_or_create_userbot
-    from toxic.modules.topic_mirror import is_user_mirror_running, run_topic_mirror, run_channel_to_topics_mirror
+    from toxic.modules.topic_mirror import (
+        is_user_mirror_running,
+        run_topic_mirror,
+        run_channel_to_topics_mirror,
+        resolve_source_chat_and_client,
+    )
 
-    print("[SmartDetector] Live Content Detector engine started (45s poll).")
+    print("[SmartDetector] Live Content Detector engine started (30s smart poll).")
     try:
         await asyncio.wait_for(_auto_resume_done_event.wait(), timeout=20)
     except Exception:
         pass
-    await asyncio.sleep(30)
+    await asyncio.sleep(10)
     bot_key = str(getattr(toxic, "BOT_ID", None) or (app.me.id if getattr(app, "me", None) else "default"))
+    _default_owner = int(OWNER_ID[0] if isinstance(OWNER_ID, list) and OWNER_ID else (OWNER_ID or 7741467286))
+    _last_triggered_marker = {}  # (src_chat_id, tgt_chat_id) -> (marker_id, ts)
 
     while True:
         try:
             sessions = await get_all_live_detect_sessions(bot_id=bot_key)
             for sess in sessions:
                 try:
-                    src_chat_id = int(sess.get("src_chat_id", 0))
-                    tgt_chat_id = int(sess.get("tgt_chat_id", 0))
-                    user_id = int(sess.get("user_id", 0))
+                    src_chat_id = int(sess.get("src_chat_id") or 0)
+                    tgt_chat_id = int(sess.get("tgt_chat_id") or 0)
+                    raw_uid = sess.get("user_id")
+                    user_id = int(raw_uid) if raw_uid else _default_owner
                     if not src_chat_id or not tgt_chat_id or not user_id:
                         continue
 
@@ -578,41 +588,86 @@ async def smart_content_detector_loop():
                     user_running, _ = is_user_mirror_running(user_id)
                     user_busy = user_running or bool(batch_active_loops.get(user_id))
 
-                    last_msg_id = int(sess.get("last_msg_id", 0))
-                    # Also check max last_msg_id across topics if top-level is 0
-                    for t_info in (sess.get("topics") or {}).values():
-                        t_last = int(t_info.get("last_msg_id", 0) or 0)
-                        if t_last > last_msg_id:
-                            last_msg_id = t_last
+                    saved_topics = sess.get("topics") or {}
+                    top_last_msg_id = int(sess.get("last_msg_id") or 0)
+                    for t_info in saved_topics.values():
+                        t_last = int((t_info or {}).get("last_msg_id") or 0)
+                        if t_last > top_last_msg_id:
+                            top_last_msg_id = t_last
 
-                    if last_msg_id <= 0:
+                    # Pick a working userbot (or pro_client / app) and resolve peer safely
+                    ub_cand = await get_or_create_userbot(user_id)
+                    if not ub_cand or not getattr(ub_cand, "is_connected", False):
+                        ub_cand = get_client()
+                    src_cl, _, _, _ = await resolve_source_chat_and_client(ub_cand, app, src_chat_id)
+                    if not src_cl:
                         continue
 
-                    # Pick an available client to peek latest message ID in source
-                    client = await get_or_create_userbot(user_id)
-                    if not client or not getattr(client, "is_connected", False):
-                        client = get_client() or app
+                    sess_type = sess.get("session_type", "mirror")
+                    has_new_content = False
+                    latest_marker = 0
+                    new_summary = ""
 
-                    latest_id = 0
-                    try:
-                        async for m in client.get_chat_history(src_chat_id, limit=1):
-                            latest_id = int(m.id)
-                            break
-                    except Exception:
+                    # 1. For Forum Supergroups: check EVERY topic's top_message + new topics via 1 GetForumTopics RPC!
+                    if sess_type != "c2t":
                         try:
-                            async for m in app.get_chat_history(src_chat_id, limit=1):
-                                latest_id = int(m.id)
-                                break
+                            peer = await src_cl.resolve_peer(src_chat_id)
+                            res = await asyncio.wait_for(
+                                src_cl.invoke(raw.functions.messages.GetForumTopics(
+                                    peer=peer, offset_date=0, offset_id=0, offset_topic=0, limit=100
+                                )),
+                                timeout=10.0,
+                            )
+                            for t in getattr(res, "topics", []) or []:
+                                tid = int(getattr(t, "id", 0) or 0)
+                                top_m = int(getattr(t, "top_message", 0) or 0)
+                                if not tid or not top_m:
+                                    continue
+                                if top_m > latest_marker:
+                                    latest_marker = top_m
+                                saved_t = saved_topics.get(str(tid)) or {}
+                                saved_t_last = int(saved_t.get("last_msg_id") or 0)
+                                if top_m > saved_t_last and (saved_t_last > 0 or tid not in saved_topics):
+                                    has_new_content = True
+                                    t_title = getattr(t, "title", None) or f"Topic {tid}"
+                                    new_summary = f"`{t_title}` (`#{saved_t_last + 1}` ➔ `#{top_m}`)"
+                                    break
                         except Exception:
                             pass
 
-                    if latest_id > last_msg_id:
+                    # 2. Fallback / Flat Channel (c2t): check latest message via userbot/pro_client history
+                    if not has_new_content:
+                        hist_client = src_cl
+                        if getattr(getattr(hist_client, "me", None), "is_bot", False) or hist_client == app:
+                            # Bots cannot call get_chat_history; pick a connected userbot if available
+                            for pc in ([ub_cand] + list(pro_clients or [])):
+                                if pc and getattr(pc, "is_connected", False):
+                                    hist_client = pc
+                                    break
+                        if hist_client and hist_client != app:
+                            try:
+                                async for m in hist_client.get_chat_history(src_chat_id, limit=1):
+                                    latest_id = int(m.id)
+                                    if latest_id > latest_marker:
+                                        latest_marker = latest_id
+                                    if top_last_msg_id > 0 and latest_id > top_last_msg_id:
+                                        has_new_content = True
+                                        new_summary = f"`#{top_last_msg_id + 1}` ➔ `#{latest_id}`"
+                                    break
+                            except Exception:
+                                pass
+
+                    if has_new_content:
+                        prev_trig = _last_triggered_marker.get((src_chat_id, tgt_chat_id))
+                        if prev_trig and prev_trig[0] >= latest_marker and (time.time() - prev_trig[1]) < 900:
+                            continue
+                        _last_triggered_marker[(src_chat_id, tgt_chat_id)] = (latest_marker, time.time())
+
                         src_title = sess.get("src_title") or str(src_chat_id)
                         tgt_title = sess.get("tgt_title") or str(tgt_chat_id)
-                        sess_type = sess.get("session_type", "mirror")
 
                         if user_busy:
-                            # User already has a task running (e.g. Manual Task or Group 1) — queue this group cleanly!
+                            # User already has a task running — queue this group cleanly!
                             from toxic.core.task_queue import enqueue_task, get_queue_count
                             added = enqueue_task({
                                 "task_type": sess_type,
@@ -628,21 +683,21 @@ async def smart_content_detector_loop():
                                 try:
                                     await app.send_message(
                                         user_id,
-                                        f"📡 **[SMART QUEUE]** New posts detected in `{src_title}` (`#{last_msg_id + 1}` ➔ `#{latest_id}`)\n"
+                                        f"📡 **[SMART QUEUE]** New posts detected in `{src_title}` ({new_summary})\n"
                                         f"⏳ Queued at **#{q_len}** — current task finish hote hi apne aap start ho jayega!"
                                     )
                                 except Exception:
                                     pass
                             continue
 
-                        print(f"[SmartDetector] 📡 New content detected in '{src_title}' (latest=#{latest_id} > checkpoint=#{last_msg_id})! Auto-extracting...")
+                        print(f"[SmartDetector] 📡 New content detected in '{src_title}' ({new_summary})! Auto-extracting...")
                         notify_msg = None
                         try:
                             notify_msg = await app.send_message(
                                 user_id,
                                 f"📡 **[SMART CONTENT DETECTOR]**\n"
                                 f"━━━━━━━━━━━━━━━\n"
-                                f"🆕 New posts detected in `{src_title}` (`#{last_msg_id + 1}` ➔ `#{latest_id}`)\n"
+                                f"🆕 New posts detected in `{src_title}` ({new_summary})\n"
                                 f"📥 **Target:** `{tgt_title}`\n"
                                 f"⚡ Auto-extracting now..."
                             )
@@ -668,10 +723,10 @@ async def smart_content_detector_loop():
                             ))
                 except Exception as se:
                     print(f"[SmartDetector] Session check error: {se}")
-                await asyncio.sleep(2)
+                await asyncio.sleep(1.5)
         except Exception as e:
             print(f"[SmartDetector] Loop error: {e}")
-        await asyncio.sleep(45)
+        await asyncio.sleep(30)
 
 
 async def smart_queue_worker_loop():
