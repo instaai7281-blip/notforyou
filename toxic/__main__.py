@@ -548,6 +548,7 @@ async def smart_disk_cleaner_loop():
 
 async def smart_content_detector_loop():
     """Smart Content Detector: watches live-enabled source groups/channels (per-topic + channel) and auto-extracts new posts into Target Topics."""
+    import time
     import toxic
     from config import OWNER_ID
     from pyrogram import raw
