@@ -3041,15 +3041,16 @@ async def scan_and_compare_session(user_id: int, src_chat_id: int, tgt_chat_id: 
                 pass
 
 
-@app.on_callback_query(filters.regex(r"^tm_scan_(-?\d+)_(-?\d+)$"))
+@app.on_callback_query(filters.regex(r"^tm_scan_(.+?)_(-?\d+)$"))
 async def scan_session_callback(_, query: CallbackQuery):
     user_id = query.from_user.id
     if await chk_mirror_user(user_id) != 0:
         await query.answer("🔒 Topic Mirroring requires the Topic Mirror Plan!", show_alert=True)
         return
 
-    match = re.search(r"^tm_scan_(-?\d+)_(-?\d+)$", query.data)
-    src_chat_id = int(match.group(1))
+    match = re.search(r"^tm_scan_(.+?)_(-?\d+)$", query.data)
+    raw_src = match.group(1)
+    src_chat_id = int(raw_src) if raw_src.lstrip("-").isdigit() else raw_src
     tgt_chat_id = int(match.group(2))
 
     await query.answer("🔍 Scanning topics & comparing content... Please wait...")
@@ -3098,15 +3099,16 @@ async def scan_session_callback(_, query: CallbackQuery):
     )
 
 
-@app.on_callback_query(filters.regex(r"^tm_sync_(-?\d+)_(-?\d+)$"))
+@app.on_callback_query(filters.regex(r"^tm_sync_(.+?)_(-?\d+)$"))
 async def sync_session_callback(_, query: CallbackQuery):
     user_id = query.from_user.id
     if await chk_mirror_user(user_id) != 0:
         await query.answer("🔒 Topic Mirroring requires the Topic Mirror Plan!", show_alert=True)
         return
 
-    match = re.search(r"^tm_sync_(-?\d+)_(-?\d+)$", query.data)
-    src_chat_id = int(match.group(1))
+    match = re.search(r"^tm_sync_(.+?)_(-?\d+)$", query.data)
+    raw_src = match.group(1)
+    src_chat_id = int(raw_src) if raw_src.lstrip("-").isdigit() else raw_src
     tgt_chat_id = int(match.group(2))
 
     user_running, u_state = is_user_mirror_running(user_id)
@@ -6975,6 +6977,14 @@ async def run_channel_to_topics_mirror(
             await app.send_message(user_id, err_ub, parse_mode=ParseMode.HTML)
         return
 
+    # Canonicalize numeric src_chat_id so Hub never gets duplicate sessions for @username vs -100...
+    raw_src_input = src_chat_id
+    src_username = getattr(src_chat, "username", None)
+    if getattr(src_chat, "id", None):
+        src_chat_id = int(src_chat.id)
+    is_src_public = bool(src_username) or (isinstance(raw_src_input, str) and not str(raw_src_input).lstrip("-").isdigit())
+    public_copy_from_id = src_username if src_username else (raw_src_input if is_src_public else src_chat_id)
+
     # Check target chat
     try:
         tgt_chat = await app.get_chat(tgt_chat_id)
@@ -7021,12 +7031,16 @@ async def run_channel_to_topics_mirror(
     except Exception as m_t_err:
         print(f"[C2T] Notice loading MongoDB topics: {m_t_err}")
 
-    # Save C2T session metadata in mirror_db so it appears in Mirror Hub with all buttons
+    # Save C2T session metadata in mirror_db without creating duplicate entries
     from toxic.core.mongo.db import mirror_db
     try:
-        await db.save_mirror_session_info(user_id, src_chat_id, tgt_chat_id, src_title, tgt_title)
+        # Remove any stale username-keyed duplicate doc if we now have canonical numeric src_chat_id
+        if str(raw_src_input) != str(src_chat_id):
+            await mirror_db.delete_many({"_id": f"{raw_src_input}_{tgt_chat_id}"})
+        existing_c2t_doc = await db.get_mirror_session(src_chat_id, tgt_chat_id)
+        c2t_doc_id = existing_c2t_doc.get("_id") if existing_c2t_doc else f"{src_chat_id}_{tgt_chat_id}"
         await mirror_db.update_one(
-            {"_id": f"{src_chat_id}_{tgt_chat_id}"},
+            {"_id": c2t_doc_id},
             {
                 "$set": {
                     "session_type": "c2t",
@@ -7104,12 +7118,9 @@ async def run_channel_to_topics_mirror(
         if status_msg and user_id in active_mirrors and isinstance(active_mirrors[user_id], dict):
             active_mirrors[user_id]["status_msg"] = status_msg
 
-    # Detect if public channel for lightning-fast fetching and forwarding
-    is_src_public = bool(getattr(src_chat, "username", None)) or (isinstance(src_chat_id, str) and not str(src_chat_id).startswith("-100"))
-
-    # Fetch messages in chunks: if public, try app FIRST to avoid userbot rate limits!
+    # Fetch messages in chunks: if public, try app FIRST with 200-msg chunks for max speed!
     msg_ids = list(range(effective_start + 1, effective_end + 1))
-    chunk_size = 100
+    chunk_size = 200
     chunks = [msg_ids[i:i + chunk_size] for i in range(0, len(msg_ids), chunk_size)]
     messages_to_copy = []
 
@@ -7120,8 +7131,8 @@ async def run_channel_to_topics_mirror(
         temp_collected = []
         try:
             for chk in chunks:
-                fetched_msgs = await fetch_client.get_messages(src_chat_id, message_ids=chk)
-                await asyncio.sleep(0.3)
+                fetched_msgs = await fetch_client.get_messages(public_copy_from_id if (fetch_client == app and is_src_public) else src_chat_id, message_ids=chk)
+                await asyncio.sleep(0.1)
                 msg_list = fetched_msgs if isinstance(fetched_msgs, list) else [fetched_msgs]
                 for m in msg_list:
                     if m and not getattr(m, "empty", False) and getattr(m, "id", None):
@@ -7288,7 +7299,7 @@ async def run_channel_to_topics_mirror(
                 success, method, sent_msg_id = await transfer_single_message(
                     userbot=userbot,
                     app=app,
-                    src_chat_id=src_chat_id,
+                    src_chat_id=public_copy_from_id if is_src_public else src_chat_id,
                     tgt_chat_id=tgt_chat_id,
                     tgt_topic_id=tgt_topic_id,
                     msg=msg,
