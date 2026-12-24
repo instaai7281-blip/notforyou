@@ -783,8 +783,28 @@ async def get_user_mirror_sessions(user_id, limit=0):
     return sessions
 
 async def delete_mirror_session(src_chat_id, tgt_chat_id):
-    """Deletes a saved mirror session."""
-    await mirror_db.delete_one({"_id": f"{src_chat_id}_{tgt_chat_id}"})
+    """Deletes a saved mirror/C2T session across all chat ID variants and clears its C2T checkpoints."""
+    try:
+        s_vars = _get_chat_id_variants(src_chat_id)
+        t_vars = _get_chat_id_variants(tgt_chat_id)
+        id_list = [f"{s}_{t}" for s in s_vars for t in t_vars]
+        await mirror_db.delete_many({
+            "$or": [
+                {"_id": {"$in": id_list}},
+                {"src_chat_id": {"$in": s_vars}, "tgt_chat_id": {"$in": t_vars}}
+            ]
+        })
+        try:
+            await c2t_db.delete_many({
+                "$or": [
+                    {"_id": {"$in": id_list}},
+                    {"src_chat_id": {"$in": s_vars}, "tgt_chat_id": {"$in": t_vars}}
+                ]
+            })
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[MongoDB] delete_mirror_session error: {e}")
 
 async def get_mirror_sessions_by_chat(chat_id):
     """Retrieves all saved mirror sessions associated with a target or source group ID."""

@@ -3395,14 +3395,15 @@ async def session_options_callback(_, query: CallbackQuery):
             pass
 
 
-@app.on_callback_query(filters.regex(r"^tm_live_(-?\d+)_(-?\d+)$"))
+@app.on_callback_query(filters.regex(r"^tm_live_(.+?)_(-?\d+)$"))
 async def toggle_live_detect_callback(_, query: CallbackQuery):
     user_id = query.from_user.id
     if await chk_mirror_user(user_id) != 0:
         await query.answer("🔒 Topic Mirror Plan required!", show_alert=True)
         return
-    match = re.search(r"^tm_live_(-?\d+)_(-?\d+)$", query.data)
-    src_chat_id = int(match.group(1))
+    match = re.search(r"^tm_live_(.+?)_(-?\d+)$", query.data)
+    raw_src = match.group(1)
+    src_chat_id = int(raw_src) if raw_src.lstrip("-").isdigit() else raw_src
     tgt_chat_id = int(match.group(2))
 
     new_state = await db.toggle_mirror_live_detect(src_chat_id, tgt_chat_id, bot_id=_get_bot_id_str())
@@ -4089,14 +4090,15 @@ async def timezone_selected_callback(client, query: CallbackQuery):
     )
 
 
-@app.on_callback_query(filters.regex(r"^tm_disablesched_(-?\d+)_(-?\d+)$"))
+@app.on_callback_query(filters.regex(r"^tm_disablesched_(.+?)_(-?\d+)$"))
 async def disable_schedule_callback(_, query: CallbackQuery):
     user_id = query.from_user.id
     if await chk_mirror_user(user_id) != 0:
         await query.answer("🔒 Topic Mirror Plan required!", show_alert=True)
         return
-    match = re.search(r"^tm_disablesched_(-?\d+)_(-?\d+)$", query.data)
-    src_chat_id = int(match.group(1))
+    match = re.search(r"^tm_disablesched_(.+?)_(-?\d+)$", query.data)
+    raw_src = match.group(1)
+    src_chat_id = int(raw_src) if raw_src.lstrip("-").isdigit() else raw_src
     tgt_chat_id = int(match.group(2))
     await db.disable_mirror_auto_schedule(src_chat_id, tgt_chat_id, bot_id=_get_bot_id_str())
     await query.answer("🚫 Auto-Update schedule disabled!", show_alert=True)
@@ -4109,32 +4111,39 @@ async def disable_schedule_callback(_, query: CallbackQuery):
     )
 
 
-@app.on_callback_query(filters.regex(r"^tm_delsess_(-?\d+)_(-?\d+)$"))
+@app.on_callback_query(filters.regex(r"^tm_delsess_(.+?)_(-?\d+)$"))
 async def delete_single_session_callback(_, query: CallbackQuery):
     user_id = query.from_user.id
     if await chk_mirror_user(user_id) != 0:
         await query.answer("🔒 Topic Mirroring requires the ₹299 Topic Mirror Plan!", show_alert=True)
         return
-    match = re.search(r"^tm_delsess_(-?\d+)_(-?\d+)$", query.data)
-    src_chat_id = int(match.group(1))
+    match = re.search(r"^tm_delsess_(.+?)_(-?\d+)$", query.data)
+    if not match:
+        await query.answer("❌ Invalid session ID.", show_alert=True)
+        return
+    raw_src = match.group(1)
+    src_chat_id = int(raw_src) if raw_src.lstrip("-").isdigit() else raw_src
     tgt_chat_id = int(match.group(2))
     await db.delete_mirror_session(src_chat_id, tgt_chat_id)
     await query.answer("🗑️ Session deleted!", show_alert=True)
     
     saved_sessions = await db.get_user_mirror_sessions(user_id)
-    if saved_sessions:
-        hub_kb = build_mirror_hub_keyboard(user_id, saved_sessions)
-        await query.message.edit_text(
-            f"🎛️ **Topic Mirroring Hub**\n\n"
-            f"Found **{len(saved_sessions)}** saved group session(s).\n"
-            f"Click any saved session to manage, continue, or start a new mirror:",
-            reply_markup=hub_kb
-        )
-    else:
-        await query.message.edit_text(
-            "ℹ️ **No saved mirror sessions remaining.**\n\nUse `/mirror` to start a fresh mirror anytime.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ Start New Mirror", callback_data="tm_new")]])
-        )
+    try:
+        if saved_sessions:
+            hub_kb = build_mirror_hub_keyboard(user_id, saved_sessions)
+            await query.message.edit_text(
+                f"🎛️ **Topic Mirroring Hub**\n\n"
+                f"Found **{len(saved_sessions)}** saved group session(s).\n"
+                f"Click any saved session to manage, continue, or start a new mirror:",
+                reply_markup=hub_kb
+            )
+        else:
+            await query.message.edit_text(
+                "ℹ️ **No saved mirror sessions remaining.**\n\nUse `/mirror` to start a fresh mirror anytime.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ Start New Mirror", callback_data="tm_new")]])
+            )
+    except Exception:
+        pass
 
 
 @app.on_callback_query(filters.regex(r"^tm_hub(?:_page_(\d+))?$"))
@@ -4161,19 +4170,20 @@ async def back_to_hub_callback(_, query: CallbackQuery):
         )
 
 
-@app.on_callback_query(filters.regex(r"^tm_res_(-?\d+)_(-?\d+)$"))
+@app.on_callback_query(filters.regex(r"^tm_res_(.+?)_(-?\d+)$"))
 async def resume_session_callback(_, query: CallbackQuery):
     user_id = query.from_user.id
     if await chk_mirror_user(user_id) != 0:
         await query.answer("🔒 Topic Mirroring requires the ₹299 Topic Mirror Plan! Upgrade via /plans.", show_alert=True)
         return
         
-    match = re.search(r"^tm_res_(-?\d+)_(-?\d+)$", query.data)
+    match = re.search(r"^tm_res_(.+?)_(-?\d+)$", query.data)
     if not match:
         await query.answer("❌ Invalid session data.", show_alert=True)
         return
         
-    src_chat_id = int(match.group(1))
+    raw_src = match.group(1)
+    src_chat_id = int(raw_src) if raw_src.lstrip("-").isdigit() else raw_src
     tgt_chat_id = int(match.group(2))
     
     if user_id in active_mirrors and isinstance(active_mirrors[user_id], dict) and active_mirrors[user_id].get("running"):
@@ -4227,10 +4237,15 @@ async def clear_sessions_callback(_, query: CallbackQuery):
         return
     saved = await db.get_user_mirror_sessions(user_id)
     for s in saved:
-        raw_id = s.get("_id", "")
-        if "_" in raw_id:
-            p = raw_id.split("_")
-            await db.delete_mirror_session(p[0], p[1])
+        s_src = s.get("src_chat_id")
+        s_tgt = s.get("tgt_chat_id")
+        if s_src and s_tgt:
+            await db.delete_mirror_session(s_src, s_tgt)
+        else:
+            raw_id = str(s.get("_id", ""))
+            if "_" in raw_id:
+                p = raw_id.rsplit("_", 1)
+                await db.delete_mirror_session(p[0], p[1])
     await query.answer("🗑️ All saved mirror sessions cleared!", show_alert=True)
     await query.message.edit_text(
         "🗑️ **All saved mirror sessions have been cleared.**\n\nUse `/mirror` to start a new mirror session anytime.",
