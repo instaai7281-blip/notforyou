@@ -2164,17 +2164,20 @@ async def transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_to
     # 2.5 FAST PATH: Server-Side Copy or Direct Forward (skip immediately if source is protected!)
     is_protected_src = bool(getattr(msg, "has_protected_content", False) or getattr(getattr(msg, "chat", None), "has_protected_content", False))
     if not is_protected_src:
-        try:
-            orig_cap = msg.caption.markdown if hasattr(msg.caption, 'markdown') and msg.caption.markdown else (msg.caption or "")
-            final_caption = await clean_and_brand_caption(user_id, orig_cap)
-            caption_html = format_caption_to_html(final_caption) if final_caption else None
+        orig_cap = msg.caption.markdown if hasattr(msg.caption, 'markdown') and msg.caption.markdown else (msg.caption or "")
+        final_caption = await clean_and_brand_caption(user_id, orig_cap)
+        caption_html = format_caption_to_html(final_caption) if final_caption else None
+        # Clamp caption to Telegram's 1024-char limit so copy_message never fails with MEDIA_CAPTION_TOO_LONG
+        safe_copy_cap = (caption_html or final_caption or "")[:1020] if (caption_html or final_caption) else None
+        safe_copy_pm = ParseMode.HTML if caption_html else None
 
+        try:
             copied_msg = await app.copy_message(
                 chat_id=tgt_chat_id,
                 from_chat_id=src_chat_id,
                 message_id=msg.id,
-                caption=caption_html or final_caption,
-                parse_mode=ParseMode.HTML if caption_html else None,
+                caption=safe_copy_cap,
+                parse_mode=safe_copy_pm,
                 message_thread_id=effective_tgt_topic_id,
                 reply_to_message_id=effective_tgt_topic_id
             )
@@ -2185,7 +2188,25 @@ async def transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_to
         except FloodWait as fw:
             await asyncio.sleep(fw.value + 1)
             return await transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_topic_id, msg, user_id, is_general_topic=is_general_topic, src_client=src_client, is_public=is_public)
-        except Exception as cp_err:
+        except Exception:
+            # Retry app.copy_message without HTML parse_mode if caption entity formatting caused 400
+            if safe_copy_pm is not None:
+                try:
+                    copied_msg = await app.copy_message(
+                        chat_id=tgt_chat_id,
+                        from_chat_id=src_chat_id,
+                        message_id=msg.id,
+                        caption=(final_caption[:1000] if final_caption else None),
+                        message_thread_id=effective_tgt_topic_id,
+                        reply_to_message_id=effective_tgt_topic_id
+                    )
+                    if copied_msg:
+                        sent_id = getattr(copied_msg, 'id', None)
+                        await _log_msg(copied_msg)
+                        return True, "fast_copy_plain", sent_id
+                except Exception:
+                    pass
+
             # 2.6 FAST PATH: Userbot direct server-side copy
             if userbot:
                 try:
@@ -2193,8 +2214,8 @@ async def transfer_single_message(userbot, app, src_chat_id, tgt_chat_id, tgt_to
                         chat_id=tgt_chat_id,
                         from_chat_id=src_chat_id,
                         message_id=msg.id,
-                        caption=caption_html or final_caption,
-                        parse_mode=ParseMode.HTML if caption_html else None,
+                        caption=safe_copy_cap,
+                        parse_mode=safe_copy_pm,
                         message_thread_id=effective_tgt_topic_id,
                         reply_to_message_id=effective_tgt_topic_id
                     )

@@ -1001,7 +1001,8 @@ async def get_msg(userbot: TelegramClient, sender: int, edit_id: int, msg_link: 
         # Determine if we should try a fast copy or force download
         is_private = 't.me/c/' in msg_link or 't.me/b/' in msg_link or 'tg://openmessage' in msg_link
         _rename_pref = (get_user_rename_preference(sender) or "").replace("⚝", "").strip()
-        force_extraction = bool(thumbnail(sender) or _rename_pref)
+        # Public channels ALWAYS use instant server-side fast-copy/forward first (0 download)!
+        force_extraction = bool(is_private and (thumbnail(sender) or _rename_pref))
 
         # Set initial status message if not already set (e.g. by story/private link logic above)
         if not edit and not is_batch:
@@ -1628,15 +1629,16 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
                 except Exception:
                     result = None
                 if not result:
+                    c_kwargs = {}
+                    if topic_id:
+                        c_kwargs["reply_to_message_id"] = topic_id
+                    if final_caption:
+                        c_html = format_caption_to_html(final_caption)
+                        cap_use = (c_html or final_caption)[:1020]
+                        c_kwargs["caption"] = cap_use
+                        if c_html:
+                            c_kwargs["parse_mode"] = ParseMode.HTML
                     try:
-                        c_kwargs = {}
-                        if topic_id:
-                            c_kwargs["reply_to_message_id"] = topic_id
-                        if final_caption:
-                            c_html = format_caption_to_html(final_caption)
-                            c_kwargs["caption"] = c_html or final_caption
-                            if c_html:
-                                c_kwargs["parse_mode"] = ParseMode.HTML
                         result = await app.copy_message(
                             chat_id=target_chat_id,
                             from_chat_id=chat_id,
@@ -1644,7 +1646,19 @@ async def copy_message_with_chat_id(app, userbot, sender, chat_id, message_id, e
                             **c_kwargs
                         )
                     except Exception:
-                        pass
+                        # Retry without parse_mode / trimmed plain caption so HTML/length errors never force slow download!
+                        try:
+                            plain_kwargs = {"reply_to_message_id": topic_id} if topic_id else {}
+                            if final_caption:
+                                plain_kwargs["caption"] = final_caption[:1000]
+                            result = await app.copy_message(
+                                chat_id=target_chat_id,
+                                from_chat_id=chat_id,
+                                message_id=message_id,
+                                **plain_kwargs
+                            )
+                        except Exception:
+                            pass
             elif msg.text:
                 cleaned_text = clean_text_message(msg.text.markdown if hasattr(msg.text, 'markdown') else str(msg.text), sender)
                 if not cleaned_text.strip():
