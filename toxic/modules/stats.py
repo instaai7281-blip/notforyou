@@ -488,18 +488,23 @@ async def _fetch_live_community_data(client):
                 # If we could fetch chat_obj but get_chat_member failed, keep as unknown/member
                 bot_status = "member"
 
-            # Resolve best clickable link for easy navigation
+            # Resolve best clickable link (private admin chats get a 1-day expiring invite link)
             link = None
             uname = getattr(chat_obj, "username", None)
             if uname:
                 link = f"https://t.me/{uname}"
-            elif getattr(chat_obj, "invite_link", None):
-                link = chat_obj.invite_link
             elif is_admin:
                 try:
-                    link = await asyncio.wait_for(client.export_chat_invite_link(cid), timeout=6.0)
+                    expire_dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)
+                    inv = await asyncio.wait_for(
+                        client.create_chat_invite_link(cid, expire_date=expire_dt, name="Community 24h"),
+                        timeout=6.0,
+                    )
+                    link = getattr(inv, "invite_link", None)
                 except Exception:
-                    link = None
+                    link = getattr(chat_obj, "invite_link", None)
+            elif getattr(chat_obj, "invite_link", None):
+                link = chat_obj.invite_link
 
             if not link and str(cid).startswith("-100"):
                 link = f"https://t.me/c/{str(cid)[4:]}/1"
