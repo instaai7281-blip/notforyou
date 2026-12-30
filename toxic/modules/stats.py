@@ -362,108 +362,393 @@ async def revoke_p_user_callback(client, query: CallbackQuery):
 
 
 # ─── Total Community & Channel Member Counter Command (/community) ───
+_COMMUNITY_CACHE = {}  # user_id -> {"data": ..., "filter": "admin"|"all", "page": 0}
+_COMMUNITY_PER_PAGE = 12
+
+
+async def _fetch_live_community_data(client):
+    """Concurrently gathers and refreshes live data across all bot chats, checking admin status and links."""
+    import asyncio
+    from pyrogram.enums import ChatMemberStatus
+    from pyrogram.errors import FloodWait
+    from toxic.core.mongo.db import (
+        get_all_broadcast_chats,
+        get_auth_channels,
+        get_log_channel,
+        mirror_db,
+        add_joined_chat,
+    )
+    from toxic.core.mongo.users_db import get_all_registered_users
+
+    seen_chat_ids = set()
+    chat_candidates = []  # list of (chat_id, fallback_title, fallback_type)
+
+    def _add_candidate(raw_cid, title="", c_type=None):
+        try:
+            cid = int(raw_cid)
+        except Exception:
+            return
+        if cid >= 0 or cid in seen_chat_ids:
+            return
+        seen_chat_ids.add(cid)
+        chat_candidates.append((cid, title or f"Chat {cid}", c_type))
+
+    # 1. From broadcast / joined chats collections
+    try:
+        for c in (await get_all_broadcast_chats() or []):
+            _add_candidate(c.get("chat_id"), c.get("title", ""), c.get("chat_type"))
+    except Exception as e:
+        print(f"[Community] broadcast DB error: {e}")
+
+    # 2. From Smart Broadcast destinations collection
+    try:
+        from toxic.modules.smart_broadcast import _dest_col
+        async for d in _dest_col.find({"chat_id": {"$lt": 0}}):
+            _add_candidate(d.get("chat_id"), d.get("title", ""), d.get("chat_type"))
+    except Exception as e:
+        print(f"[Community] smart_broadcast DB error: {e}")
+
+    # 3. From Topic Mirror target groups
+    try:
+        async for doc in mirror_db.find({}, {"tgt_chat_id": 1, "tgt_title": 1}):
+            _add_candidate(doc.get("tgt_chat_id"), doc.get("tgt_title", ""), "supergroup")
+    except Exception as e:
+        print(f"[Community] mirror_db error: {e}")
+
+    # 4. From Auth & Log channels
+    try:
+        for ac in (await get_auth_channels() or []):
+            _add_candidate(ac, f"Auth Channel {ac}", "channel")
+        log_ch = await get_log_channel()
+        if log_ch:
+            _add_candidate(log_ch, f"Log Channel {log_ch}", "channel")
+    except Exception as e:
+        print(f"[Community] auth/log DB error: {e}")
+
+    # 5. From active dialogs (if supported)
+    try:
+        async for dialog in client.get_dialogs():
+            ch = dialog.chat
+            if ch and ch.id < 0:
+                ct = "channel" if ch.type == ChatType.CHANNEL else "supergroup"
+                _add_candidate(ch.id, ch.title or str(ch.id), ct)
+    except Exception:
+        pass
+
+    me = getattr(client, "me", None) or await client.get_me()
+    bot_id = me.id
+
+    sem = asyncio.Semaphore(8)
+    results = []
+    unreachable_count = 0
+
+    async def _inspect_chat(cid, fallback_title, fallback_type):
+        nonlocal unreachable_count
+        async with sem:
+            chat_obj = None
+            for attempt in range(2):
+                try:
+                    chat_obj = await asyncio.wait_for(client.get_chat(cid), timeout=10.0)
+                    break
+                except FloodWait as fw:
+                    await asyncio.sleep(int(getattr(fw, "value", 3)) + 1)
+                except Exception:
+                    break
+
+            if not chat_obj:
+                unreachable_count += 1
+                return None
+
+            members = getattr(chat_obj, "members_count", None)
+            if not members:
+                try:
+                    members = await asyncio.wait_for(client.get_chat_members_count(cid), timeout=6.0)
+                except Exception:
+                    members = 0
+            members = int(members or 0)
+
+            is_ch = chat_obj.type == ChatType.CHANNEL or fallback_type == "channel"
+            title = (chat_obj.title or fallback_title or str(cid)).strip()
+
+            # Check live bot admin/member status
+            is_admin = False
+            bot_status = "member"
+            try:
+                cm = await asyncio.wait_for(client.get_chat_member(cid, bot_id), timeout=6.0)
+                st = getattr(cm, "status", None)
+                if st in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+                    is_admin = True
+                    bot_status = "admin"
+                elif st in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
+                    unreachable_count += 1
+                    return None
+                elif st == ChatMemberStatus.RESTRICTED:
+                    bot_status = "restricted"
+            except Exception:
+                # If we could fetch chat_obj but get_chat_member failed, keep as unknown/member
+                bot_status = "member"
+
+            # Resolve best clickable link for easy navigation
+            link = None
+            uname = getattr(chat_obj, "username", None)
+            if uname:
+                link = f"https://t.me/{uname}"
+            elif getattr(chat_obj, "invite_link", None):
+                link = chat_obj.invite_link
+            elif is_admin:
+                try:
+                    link = await asyncio.wait_for(client.export_chat_invite_link(cid), timeout=6.0)
+                except Exception:
+                    link = None
+
+            if not link and str(cid).startswith("-100"):
+                link = f"https://t.me/c/{str(cid)[4:]}/1"
+
+            # Keep joined_chats DB fresh in background
+            try:
+                asyncio.create_task(add_joined_chat(cid, title, chat_type="channel" if is_ch else "supergroup"))
+            except Exception:
+                pass
+
+            return {
+                "id": cid,
+                "title": title,
+                "is_channel": is_ch,
+                "is_admin": is_admin,
+                "bot_status": bot_status,
+                "members": members,
+                "link": link,
+                "has_public_or_invite": bool(uname or (link and "/c/" not in link)),
+            }
+
+    tasks = [asyncio.create_task(_inspect_chat(cid, t, ct)) for cid, t, ct in chat_candidates]
+    if tasks:
+        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+        for item in raw_results:
+            if isinstance(item, dict):
+                results.append(item)
+
+    results.sort(key=lambda x: (not x["is_admin"], -x["members"], x["title"].lower()))
+
+    total_bot_users = 0
+    try:
+        total_bot_users = len(await get_all_registered_users())
+    except Exception:
+        pass
+
+    ist_now = datetime.datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%d-%m-%Y %I:%M %p IST")
+
+    total_channels = sum(1 for r in results if r["is_channel"])
+    total_groups = sum(1 for r in results if not r["is_channel"])
+    total_channel_members = sum(r["members"] for r in results if r["is_channel"])
+    total_group_members = sum(r["members"] for r in results if not r["is_channel"])
+    admin_chats = [r for r in results if r["is_admin"]]
+
+    return {
+        "chats": results,
+        "admin_count": len(admin_chats),
+        "member_only_count": len(results) - len(admin_chats),
+        "total_channels": total_channels,
+        "total_groups": total_groups,
+        "total_channel_members": total_channel_members,
+        "total_group_members": total_group_members,
+        "grand_total": total_channel_members + total_group_members,
+        "total_bot_users": total_bot_users,
+        "unreachable": unreachable_count,
+        "scanned_candidates": len(chat_candidates),
+        "refreshed_at": ist_now,
+    }
+
+
+def _render_community_page(data: dict, view_filter: str = "admin", page: int = 0):
+    import html as _html
+    import math
+
+    all_chats = data.get("chats", [])
+    if view_filter == "admin":
+        filtered = [c for c in all_chats if c.get("is_admin")]
+        view_label = "👑 Admin Chats Only"
+    else:
+        filtered = all_chats
+        view_label = "🌐 All Accessible Chats"
+
+    total_items = len(filtered)
+    total_pages = max(1, math.ceil(total_items / _COMMUNITY_PER_PAGE))
+    page = max(0, min(page, total_pages - 1))
+    start = page * _COMMUNITY_PER_PAGE
+    page_items = filtered[start:start + _COMMUNITY_PER_PAGE]
+
+    lines = []
+    for idx, c in enumerate(page_items, start + 1):
+        safe_title = _html.escape(c["title"])
+        type_icon = "📢" if c["is_channel"] else "👥"
+        role_icon = "👑" if c["is_admin"] else "👤"
+        if c.get("link"):
+            title_part = f"<a href='{_html.escape(c['link'], quote=True)}'><b>{safe_title}</b></a>"
+        else:
+            title_part = f"<b>{safe_title}</b>"
+        lines.append(
+            f"{idx}. {type_icon}{role_icon} {title_part} — <code>{c['members']:,}</code>"
+        )
+
+    list_block = "\n".join(lines) if lines else (
+        "<i>No admin chats found. Tap '🌐 All Chats' to view all accessible chats.</i>"
+        if view_filter == "admin"
+        else "<i>No accessible channels or groups found.</i>"
+    )
+
+    text = (
+        f"<blockquote>🌐 <b>COMMUNITY & ADMIN NETWORK STATS</b> 🌐</blockquote>\n\n"
+        f"👑 <b>Total Reach:</b> <code>{data['grand_total']:,}</code> members\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📢 <b>Channels:</b> <code>{data['total_channels']}</code> (<code>{data['total_channel_members']:,}</code> members)\n"
+        f"🏢 <b>Groups:</b> <code>{data['total_groups']}</code> (<code>{data['total_group_members']:,}</code> members)\n"
+        f"🛡️ <b>Bot Admin In:</b> <code>{data['admin_count']}</code> | <b>Member Only:</b> <code>{data['member_only_count']}</code>\n"
+        f"🤖 <b>Bot DM Users:</b> <code>{data['total_bot_users']:,}</code> | <b>Removed/Inaccessible:</b> <code>{data['unreachable']}</code>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📋 <b>{view_label}</b> (Page <code>{page + 1}/{total_pages}</code> • <code>{total_items}</code> chats)\n"
+        f"{list_block}\n\n"
+        f"<i>🕒 Refreshed Live: {data['refreshed_at']}</i>"
+    )
+
+    buttons = []
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton("◀️ Prev", callback_data=f"comm_pg_{view_filter}_{page - 1}"))
+        nav_row.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="comm_noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"comm_pg_{view_filter}_{page + 1}"))
+        buttons.append(nav_row)
+
+    toggle_row = [
+        InlineKeyboardButton(
+            f"{'✅ ' if view_filter == 'admin' else ''}👑 Admin ({data['admin_count']})",
+            callback_data="comm_flt_admin"
+        ),
+        InlineKeyboardButton(
+            f"{'✅ ' if view_filter == 'all' else ''}🌐 All ({len(all_chats)})",
+            callback_data="comm_flt_all"
+        ),
+    ]
+    buttons.append(toggle_row)
+    buttons.append([
+        InlineKeyboardButton("🔄 Refresh Live Data", callback_data=f"comm_refresh_{view_filter}"),
+        InlineKeyboardButton("❌ Close", callback_data="comm_close"),
+    ])
+
+    return text, InlineKeyboardMarkup(buttons)
+
+
 @app.on_message(filters.command(["community", "totalmembers", "channelsmembers", "allmembers", "membercount"]) & admin_filter)
 async def community_count_command(client, message: Message):
     """
-    Counts total combined members across all channels and groups where the bot is added,
-    calculating the total size of the network/community.
+    Fetches fresh live member counts, bot admin status, and clickable links across
+    all channels & groups where the bot is present.
     Admin/Owner only.
     """
-    status_msg = await message.reply_text("🔍 **Scanning all channels and groups to count total community members...**\n<i>Please wait a few seconds...</i>", parse_mode=ParseMode.HTML)
-    
-    from toxic.core.mongo.db import get_all_broadcast_chats, joined_chats_db
-    from toxic.core.mongo.users_db import get_all_registered_users
-    import asyncio
-
-    # Discover chats from DB and active bot dialogs
-    seen_chat_ids = set()
-    chat_list = []
-
-    # 1. From database records
-    try:
-        all_db_chats = await get_all_broadcast_chats()
-        for c in all_db_chats:
-            cid = c.get("chat_id")
-            if cid and cid < 0 and cid not in seen_chat_ids:
-                seen_chat_ids.add(cid)
-                chat_list.append((cid, c.get("title", f"Chat {cid}"), c.get("chat_type")))
-    except Exception as e:
-        print(f"[CommunityCount] Error loading from DB: {e}")
-
-    # 2. From active bot dialogs if available
-    try:
-        async for dialog in client.get_dialogs():
-            chat = dialog.chat
-            if chat and chat.id < 0 and chat.id not in seen_chat_ids:
-                seen_chat_ids.add(chat.id)
-                c_type = "channel" if chat.type == ChatType.CHANNEL else "supergroup"
-                chat_list.append((chat.id, chat.title or str(chat.id), c_type))
-            await asyncio.sleep(0.02)
-    except Exception:
-        pass
-
-    total_channels = 0
-    total_groups = 0
-    total_channel_members = 0
-    total_group_members = 0
-    breakdown_lines = []
-
-    for cid, title, c_type in chat_list:
-        try:
-            chat_obj = await client.get_chat(cid)
-            members = getattr(chat_obj, "members_count", 0) or 0
-            is_ch = chat_obj.type == ChatType.CHANNEL or c_type == "channel"
-            if is_ch:
-                total_channels += 1
-                total_channel_members += members
-            else:
-                total_groups += 1
-                total_group_members += members
-
-            breakdown_lines.append({
-                "id": cid,
-                "title": chat_obj.title or title,
-                "type": "Channel 📢" if is_ch else "Group 👥",
-                "members": members
-            })
-        except Exception:
-            # Bot might have been removed or lost access
-            continue
-        await asyncio.sleep(0.05)
-
-    # Registered Bot DM Users
-    total_bot_users = 0
-    try:
-        reg_users = await get_all_registered_users()
-        total_bot_users = len(reg_users)
-    except Exception:
-        pass
-
-    grand_total = total_channel_members + total_group_members
-
-    # Sort top 10 channels/groups by member count
-    breakdown_lines.sort(key=lambda x: x["members"], reverse=True)
-    top_chats_text = ""
-    for idx, c in enumerate(breakdown_lines[:15], 1):
-        top_chats_text += f"{idx}. <b>{c['title']}</b> ({c['type']}): <code>{c['members']:,}</code> members\n"
-
-    result_text = (
-        f"<blockquote>🌐 <b>COMMUNITY & NETWORK MEMBER STATS</b> 🌐</blockquote>\n\n"
-        f"👑 <b>Total Community Reach:</b> <code>{grand_total:,}</code> members\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"📢 <b>Channels:</b> <code>{total_channels}</code> channels\n"
-        f"👥 <b>Channel Members:</b> <code>{total_channel_members:,}</code>\n\n"
-        f"🏢 <b>Groups / Supergroups:</b> <code>{total_groups}</code> groups\n"
-        f"👥 <b>Group Members:</b> <code>{total_group_members:,}</code>\n\n"
-        f"🤖 <b>Direct Bot Users (DMs):</b> <code>{total_bot_users:,}</code> users\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"📊 <b><u>Top Channels & Groups Breakdown:</u></b>\n"
-        f"{top_chats_text or '<i>No channels or groups accessible.</i>'}\n"
-        f"<i>Note: Data is refreshed live via Telegram API.</i>"
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    status_msg = await message.reply_text(
+        "🔍 <b>Refreshing live community data, admin chats & invite links...</b>\n"
+        "<i>Checking all saved channels, groups & target forums...</i>",
+        parse_mode=ParseMode.HTML,
     )
 
+    data = await _fetch_live_community_data(client)
+    default_filter = "admin" if data["admin_count"] > 0 else "all"
+    _COMMUNITY_CACHE[user_id] = {"data": data, "filter": default_filter, "page": 0}
+    text, kb = _render_community_page(data, view_filter=default_filter, page=0)
+
     try:
-        await status_msg.edit_text(result_text, parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
     except Exception:
-        await message.reply_text(result_text, parse_mode=ParseMode.HTML)
+        await message.reply_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+
+
+@app.on_callback_query(filters.regex(r"^comm_") & admin_filter)
+async def community_callback_handler(client, query: CallbackQuery):
+    user_id = query.from_user.id
+    action = query.data
+
+    if action == "comm_noop":
+        await query.answer()
+        return
+
+    if action == "comm_close":
+        await query.answer()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        return
+
+    if action.startswith("comm_refresh_"):
+        view_filter = action.split("_")[-1]
+        if view_filter not in ("admin", "all"):
+            view_filter = "admin"
+        await query.answer("🔄 Refreshing live data from Telegram...")
+        try:
+            await query.message.edit_text(
+                "🔄 <b>Refreshing live community stats, admin list & links...</b>\n"
+                "<i>Please wait a few seconds...</i>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+        data = await _fetch_live_community_data(client)
+        _COMMUNITY_CACHE[user_id] = {"data": data, "filter": view_filter, "page": 0}
+        text, kb = _render_community_page(data, view_filter=view_filter, page=0)
+        try:
+            await query.message.edit_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+        return
+
+    cached = _COMMUNITY_CACHE.get(user_id)
+    if not cached:
+        await query.answer("🔄 Cache expired, refreshing live data...")
+        data = await _fetch_live_community_data(client)
+        cached = {"data": data, "filter": "admin" if data["admin_count"] > 0 else "all", "page": 0}
+        _COMMUNITY_CACHE[user_id] = cached
+
+    if action.startswith("comm_flt_"):
+        view_filter = action.split("_")[-1]
+        if view_filter not in ("admin", "all"):
+            view_filter = "admin"
+        cached["filter"] = view_filter
+        cached["page"] = 0
+        await query.answer(f"Showing: {'Admin Chats' if view_filter == 'admin' else 'All Chats'}")
+    elif action.startswith("comm_pg_"):
+        parts = action.split("_")
+        view_filter = parts[2] if len(parts) >= 4 and parts[2] in ("admin", "all") else cached["filter"]
+        page = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+        cached["filter"] = view_filter
+        cached["page"] = page
+        await query.answer()
+
+    text, kb = _render_community_page(cached["data"], view_filter=cached["filter"], page=cached["page"])
+    try:
+        await query.message.edit_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+    except Exception:
+        pass
 
