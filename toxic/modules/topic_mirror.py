@@ -6446,10 +6446,13 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                         t_copied = topic_stats[src_topic_id]["copied"]
                         t_skipped = topic_stats[src_topic_id]["skipped"]
                         t_elapsed = time.time() - topic_start_time
+                        from toxic.modules.main import should_show_boss_header as _show_boss_hdr
+                        _is_adm = await _show_boss_hdr(user_id)
+                        _topic_hdr = "✅ 𝗖ꪮ𝗺𝗽𝗹𝗲𝘁𝗲 𝗛ꪮ 𝗚𝘆𝗮 𝗕ꪮ$$ 😎" if _is_adm else "✅ Done"
                         topic_done_msg = (
-                            "<blockquote><b>✅ 𝗖ꪮ𝗺𝗽𝗹𝗲𝘁𝗲 𝗛ꪮ 𝗚𝘆𝗮 𝗕ꪮ$$ 😎</b>\n\n"
+                            f"<blockquote><b>{_topic_hdr}</b>\n\n"
                             f"📁 <b>Topic:</b> <code>{topic_title}</code>\n"
-                            f"📥 <b>New Files Downloaded:</b> <code>{t_copied}</code> files\n"
+                            f"📥 <b>New Files Forwarded/Copied:</b> <code>{t_copied}</code> files\n"
                             f"⏩ <b>Already Up-to-date:</b> <code>{t_skipped}</code> files\n"
                             f"⏱ <b>Time Taken:</b> <code>{TimeFormatter(int(t_elapsed*1000))}</code></blockquote>"
                         )
@@ -6555,10 +6558,17 @@ async def run_topic_mirror(user_id: int, src_chat_id: int, tgt_chat_id: int, mir
                         )
                 else:
                     # Jab naya content download / update hua ho
-                    header = "⚡ 𝗔𝘂𝘁𝗼-𝗨𝗽𝗱𝗮𝘁𝗲 𝗦𝘂𝗰𝗰𝗲𝘀𝘀𝗳𝘂𝗹𝗹𝘆 𝗙𝗶𝗻𝗶𝘀𝗵𝗲𝗱! 🚀" if is_auto_update else "✅ 𝗖ꪮ𝗺𝗽𝗹𝗲𝘁𝗲 𝗛ꪮ 𝗚𝘆𝗮 𝗕ꪮ$$ 😎"
+                    from toxic.modules.main import should_show_boss_header as _show_boss_hdr
+                    _is_adm_final = await _show_boss_hdr(user_id)
+                    if is_auto_update:
+                        header = "⚡ 𝗔𝘂𝘁𝗼-𝗨𝗽𝗱𝗮𝘁𝗲 𝗦𝘂𝗰𝗰𝗲𝘀𝘀𝗳𝘂𝗹𝗹𝘆 𝗙𝗶𝗻𝗶𝘀𝗵𝗲𝗱! 🚀"
+                    elif _is_adm_final:
+                        header = "✅ 𝗖ꪮ𝗺𝗽𝗹𝗲𝘁𝗲 𝗛ꪮ 𝗚𝘆𝗮 𝗕ꪮ$$ 😎"
+                    else:
+                        header = "✅ Done"
                     target_group_msg = (
                         f"<blockquote><b>{header}</b>\n\n"
-                        f"📁 <b>New Files Downloaded & Updated:</b> <code>{overall_copied}</code> files\n"
+                        f"📁 <b>New Files Forwarded/Copied:</b> <code>{overall_copied}</code> files\n"
                         f"⏩ <b>Already Up-to-date:</b> <code>{overall_skipped}</code> files\n"
                         f"⏱ <b>Time Taken:</b> <code>{time_str}</code></blockquote>"
                     )

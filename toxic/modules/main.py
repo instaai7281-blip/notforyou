@@ -680,7 +680,11 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
                     except Exception:
                         pass
                 try:
-                    await app.send_message(chat_id, "> **✅ 𝗖ꪮ𝗺𝗽𝗹𝗲𝘁𝗲 𝗛ꪮ 𝗚𝘆𝗮 𝗕ꪮ$$ 😎**", reply_to_message_id=topic_id)
+                    if await should_show_boss_header(user_id):
+                        _done_txt = f"> **✅ 𝗖ꪮ𝗺𝗽𝗹𝗲𝘁𝗲 𝗛ꪮ 𝗚𝘆𝗮 𝗕ꪮ$$ 😎**\n> **Forwarded/Copied:** `{success_count}` | **Skipped:** `{skipped_count}` | **Failed:** `{fail_count}`"
+                    else:
+                        _done_txt = f"> **✅ Done!**\n> **Forwarded/Copied:** `{success_count}` | **Skipped:** `{skipped_count}` | **Failed:** `{fail_count}`"
+                    await app.send_message(chat_id, _done_txt, reply_to_message_id=topic_id)
                 except Exception as e:
                     print(f"Failed to send complete message to target chat: {e}")
 
@@ -721,6 +725,70 @@ async def execute_batch(user_id, base_url, cs, cl, is_tg_openmessage, freecheck)
                 await clear_bot_last_task(bot_key, user_id, "completed" if locals().get("final_status") == "Completed" else "stopped")
             except Exception:
                 pass
+
+
+_BOSS_USERS_CACHE = {"val": False, "exp": 0.0}
+
+async def should_show_boss_header(user_id: int) -> bool:
+    """Returns True for Admins/Owners always; for other users follows owner's /bossusers toggle (default OFF)."""
+    from toxic.core.mongo.db import is_admin_or_owner
+    if is_admin_or_owner(user_id):
+        return True
+    now = time.time()
+    if now < _BOSS_USERS_CACHE["exp"]:
+        return _BOSS_USERS_CACHE["val"]
+    try:
+        doc = await db.db.find_one({"_id": "global_boss_alert_users"})
+        val = bool(doc.get("enabled", False)) if doc else False
+    except Exception:
+        val = False
+    _BOSS_USERS_CACHE["val"] = val
+    _BOSS_USERS_CACHE["exp"] = now + 10.0
+    return val
+
+
+@app.on_message(filters.command(["bossusers", "bossglobal", "bossmode", "togglebossusers"]))
+async def toggle_boss_users_owner_command(_, message: Message):
+    """Owner-only toggle for 'Complete Ho Gya Boss' header on non-admin users (ON/OFF)."""
+    from toxic.core.mongo.db import is_owner
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    if not is_owner(user_id):
+        await message.reply_text("⛔ Only Bot Owners can use `/bossusers`.")
+        return
+
+    doc = await db.db.find_one({"_id": "global_boss_alert_users"}) or {}
+    current = bool(doc.get("enabled", False))
+
+    arg = message.command[1].strip().lower() if len(message.command) >= 2 else ""
+    if arg in ("on", "true", "1", "enable"):
+        new_val = True
+    elif arg in ("off", "false", "0", "disable"):
+        new_val = False
+    else:
+        new_val = not current
+
+    await db.db.update_one(
+        {"_id": "global_boss_alert_users"},
+        {"$set": {"enabled": new_val}},
+        upsert=True,
+    )
+    _BOSS_USERS_CACHE["val"] = new_val
+    _BOSS_USERS_CACHE["exp"] = time.time() + 10.0
+
+    badge = "🟢 ON (All Users)" if new_val else "🔴 OFF (Admins/Owners Only)"
+    detail = (
+        "Sabhi users ko completion pe <i>Complete Ho Gya Boss 😎</i> jayega."
+        if new_val
+        else "Sirf <b>Admins/Owners</b> ko <i>Complete Ho Gya Boss 😎</i> jayega; baaki users ko normal <b>✅ Done</b> + stats jayega."
+    )
+    await message.reply_text(
+        f"👑 <b>OWNER SETTING: BOSS COMPLETION HEADER</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚡ <b>Status:</b> <code>{badge}</code>\n\n"
+        f"• {detail}\n\n"
+        f"<i>Toggle: <code>/bossusers</code> | <code>/bossusers on</code> | <code>/bossusers off</code></i>",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 @app.on_message(filters.command(["boss", "toggleboss", "bossalert"]))
