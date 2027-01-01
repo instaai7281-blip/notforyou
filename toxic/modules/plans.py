@@ -1322,6 +1322,88 @@ async def unban_user_cmd(client, message):
     else:
         await message.reply_text("Usage: `/unban user_id`")
 
+# ─── Private Personal-Use Mode (Default: ON) ───
+# Free users receive ZERO response (silent ignore).
+# Only Owners, Admins, and currently active Premium/Mirror users (until expiry) can use the bot.
+_PRIVATE_MODE_CACHE = {"val": True, "exp": 0.0}
+
+async def is_private_mode_enabled() -> bool:
+    now = time.time()
+    if now < _PRIVATE_MODE_CACHE["exp"]:
+        return _PRIVATE_MODE_CACHE["val"]
+    try:
+        doc = await plans_db.db.database["settings"].find_one({"_id": "global_private_mode"})
+        val = bool(doc.get("enabled", True)) if doc else True
+    except Exception:
+        val = True
+    _PRIVATE_MODE_CACHE["val"] = val
+    _PRIVATE_MODE_CACHE["exp"] = now + 15.0
+    return val
+
+async def _is_authorized_personal_user(user_id: int) -> bool:
+    if not user_id:
+        return False
+    if is_admin_or_owner(user_id):
+        return True
+    try:
+        p_users = await plans_db.premium_users()
+        if user_id in p_users or str(user_id) in p_users:
+            return True
+    except Exception:
+        pass
+    try:
+        m_users = await plans_db.mirror_premium_users()
+        if user_id in m_users or str(user_id) in m_users:
+            return True
+    except Exception:
+        pass
+    return False
+
+@app.on_message(filters.private, group=-50)
+async def private_mode_user_gate(client, message):
+    user_id = message.from_user.id if message.from_user else None
+    if not user_id:
+        return
+    if not await is_private_mode_enabled():
+        return
+    if await _is_authorized_personal_user(user_id):
+        return
+    # Silently ignore all free / expired users (zero response)
+    message.stop_propagation()
+
+@app.on_callback_query(group=-50)
+async def private_mode_callback_gate(client, query):
+    user_id = query.from_user.id if query.from_user else None
+    if not user_id:
+        return
+    if not await is_private_mode_enabled():
+        return
+    if await _is_authorized_personal_user(user_id):
+        return
+    # Silently ignore callbacks from free / expired users (zero response)
+    query.stop_propagation()
+
+@app.on_message(filters.command(["privatemode", "personalmode"]) & owner_filter)
+async def toggle_private_mode_cmd(client, message):
+    current = await is_private_mode_enabled()
+    arg = message.command[1].strip().lower() if len(message.command) >= 2 else ""
+    if arg in ("on", "true", "1", "enable"):
+        new_val = True
+    elif arg in ("off", "false", "0", "disable"):
+        new_val = False
+    else:
+        new_val = not current
+    await plans_db.db.database["settings"].update_one(
+        {"_id": "global_private_mode"},
+        {"$set": {"enabled": new_val}},
+        upsert=True,
+    )
+    _PRIVATE_MODE_CACHE["val"] = new_val
+    _PRIVATE_MODE_CACHE["exp"] = time.time() + 15.0
+    status_str = "🟢 ON (Silent Personal Mode — Free users completely ignored)" if new_val else "🔴 OFF (Public Mode)"
+    await message.reply_text(f"🔒 **Private Personal-Use Mode:** `{status_str}`\n\n_Usage: `/privatemode` | `/privatemode on` | `/privatemode off`_")
+
+
 # Intercept all incoming messages from banned users at group -1 priority
 @app.on_message(group=-1)
 async def check_banned_user(client, message):

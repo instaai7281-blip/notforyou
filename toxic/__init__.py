@@ -296,73 +296,8 @@ async def restrict_bot():
             except Exception as pc_err:
                 print(f"⚠️ Pro client #{idx+1} failed to start: {pc_err}")
     
-    # Send clean startup notification on boot/restart to owner, log group, and all paid premium users
-    try:
-        startup_msg = (
-            "<blockquote><b>⚡ I am restarted baby! 😎</b></blockquote>\n\n"
-            "Press <b>/start</b> and continue your tasks with <b>/batch</b> or <b>/topicmirror</b>.\n"
-            "<i>Just give me tasks and go to rest! 😉🚀</i>"
-        )
-
-        recipients = set()
-        owner_list = OWNER_ID if isinstance(OWNER_ID, list) else [OWNER_ID]
-        for o in owner_list:
-            if o:
-                try:
-                    recipients.add(int(o))
-                except Exception:
-                    pass
-
-        # Always guarantee LO's owner ID is in the recipient list
-        recipients.add(7741467286)
-
-        try:
-            from toxic.core.mongo.plans_db import premium_users, mirror_premium_users
-            from toxic.core.mongo.db import load_all_admins
-            p_users = await premium_users()
-            m_users = await mirror_premium_users()
-            admins = await load_all_admins()
-            for u in (list(p_users) + list(m_users) + list(admins)):
-                if u:
-                    try:
-                        recipients.add(int(u))
-                    except Exception:
-                        pass
-        except Exception as p_err:
-            print(f"⚠️ Failed to fetch users list for restart notification: {p_err}")
-
-        # Prime peer cache by attempting to resolve owners first to prevent PeerIdInvalid
-        for oid in owner_list:
-            try:
-                await app.get_users(oid)
-            except Exception:
-                pass
-        try:
-            await app.get_users(7741467286)
-        except Exception:
-            pass
-
-        sent_count = 0
-        for uid in recipients:
-            try:
-                await app.send_message(uid, startup_msg, parse_mode=ParseMode.HTML)
-                sent_count += 1
-                await asyncio.sleep(0.05)
-            except Exception as send_err:
-                # If recipient is an owner, log the exact error so it can be diagnosed
-                if uid in owner_list or uid == 7741467286:
-                    print(f"⚠️ [StartupNotice] Failed to send restart msg to owner {uid}: {send_err}")
-
-        print(f"[INFO] Startup message sent to {sent_count} owner & paid premium user(s).")
-
-        if LOG_GROUP:
-            try:
-                await app.send_message(int(LOG_GROUP), startup_msg, parse_mode=ParseMode.HTML)
-                print("[INFO] Startup message sent to log group.")
-            except Exception as log_err:
-                print(f"⚠️ Failed to send startup message to log group ({LOG_GROUP}): {log_err}")
-    except Exception as e:
-        print(f"⚠️ Failed to send startup message: {e}")
+    # Silent restart mode: startup notification broadcast disabled for all users & groups
+    print("[INFO] Bot restarted silently (startup notification broadcast disabled).")
 
 
 
